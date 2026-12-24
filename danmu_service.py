@@ -2449,11 +2449,13 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <button id="svcBtn" class="secondary" onclick="toggleService()">暂停服务</button></div>
 <div class="card" id="stat"></div>
 
-<div class="card"><h2>① 连接飞牛影视（分享部署时填写自己的服务器）</h2>
+<div class="card"><h2>① 连接飞牛影视</h2>
 <p class="muted">填写飞牛影视后台地址（如 http://192.168.50.130:5666）、账号和密码，登录成功后自动读取该账号下的影视库并更新下方列表；凭证仅保存在本机配置中。</p>
 <div class="onerow"><input id="fnosBase" placeholder="http://192.168.50.130:5666">
 <input id="fnosUser" placeholder="飞牛账号"><input id="fnosPass" type="password" placeholder="飞牛密码">
-<button onclick="doFnos()">登录并读取媒体库</button><span id="fnosMsg" class="feedback"></span></div></div>
+<button onclick="doFnos()">登录并读取媒体库</button>
+<button class="secondary" onclick="testFnosApi()">获取并检测 API</button><span id="fnosMsg" class="feedback"></span></div>
+<div id="apiMsg" class="feedback" style="display:block;margin:8px 0 0"></div></div>
 
 <div class="card"><h2>② 选择影视库并下载弹幕</h2>
 <p class="muted">勾选要处理的影视库，未勾选的库不会被扫描；下载时会复用已存在的弹幕文件，不覆盖外挂字幕。</p>
@@ -2624,6 +2626,13 @@ function one(){if(!serviceEnabled){msg.textContent='服务已暂停，请先开�
 function saveCfg(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({app_id:appid.value.trim(),app_secret:appsecret.value.trim()})})
   .then(r=>r.json()).then(d=>{feedback(cfgMsg,d.msg,d.ok);appid.value=appid.value.trim();refresh();});}
+function testFnosApi(){
+  feedback(apiMsg,'正在登录并获取飞牛 API…',true);
+  fetch('/api/fnos_api',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({base:fnosBase.value.trim(),username:fnosUser.value.trim(),password:fnosPass.value})})
+  .then(r=>r.json()).then(d=>feedback(apiMsg,d.msg,d.ok))
+  .catch(e=>feedback(apiMsg,'请求失败：'+e,false));
+}
 function doFnos(){feedback(fnosMsg,'正在连接飞牛影视…',true);
   fetch('/api/fnos',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({base:fnosBase.value.trim(),username:fnosUser.value.trim(),password:fnosPass.value})})
@@ -2687,6 +2696,55 @@ refresh();setInterval(refresh,4000);
                     log("飞牛影视登录失败：%s" % msg)
                 save_config(CONFIG_PATH, cfg)
                 self._send(json.dumps({"ok": ok, "msg": msg, "libraries": mapping},
+                                      ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            if self.path == "/api/fnos_api":
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    d = {}
+                fn = cfg.setdefault("fnos", {})
+                base = str(d.get("base") or fn.get("base") or "").strip()
+                user = str(d.get("username") or fn.get("username") or "").strip()
+                pwd = d.get("password") or fn.get("password") or ""
+                if not base or not user or not pwd:
+                    self._send(json.dumps({"ok": False, "msg": "请先填写飞牛地址、账号和密码并登录"},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                if not base.startswith(("http://", "https://")):
+                    base = "http://" + base
+                if not fn.get("token") or fn.get("base") != base or fn.get("username") != user or fn.get("password") != pwd:
+                    ok, msg, _mapping, token = fnos_connect(base, user, pwd)
+                    if not ok:
+                        self._send(json.dumps({"ok": False, "msg": "登录失败：%s" % msg},
+                                              ensure_ascii=False), "application/json; charset=utf-8")
+                        return
+                    fn.update({"base": base, "username": user, "password": pwd, "token": token,
+                               "connected": True, "last_login": time.strftime("%Y-%m-%d %H:%M:%S")})
+                    save_config(CONFIG_PATH, cfg)
+                j, err = fnos_api_get(cfg, "POST", "/v/api/v1/item/list", {"page": 1, "page_size": 500})
+                if not j:
+                    self._send(json.dumps({"ok": False, "msg": "登录成功，但飞牛 API 不可用：%s" % err},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                data = j.get("data") or {}
+                items = data.get("list") or []
+                total = int(data.get("total") or len(items))
+                tv = sum(1 for x in items if str(x.get("type") or "") == "TV")
+                mv = sum(1 for x in items if str(x.get("type") or "") == "Movie")
+                days = int(cfg.get("recent_days", 7) or 7)
+                names = list((cfg.get("libraries") or {}).keys())
+                all_files, e_all = fnos_discover(cfg, names, None)
+                recent_files, _ = fnos_discover(cfg, names, days)
+                if all_files is None:
+                    self._send(json.dumps({"ok": False, "msg": "飞牛 API 异常：%s" % e_all},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                msg = ("飞牛 API 可用：读取到 %d 个条目（电视剧 %d / 电影 %d），%d 个本地视频文件，其中最近 %d 天入库 %d 个" % (
+                    total, tv, mv, len(all_files), days, len(recent_files or [])))
+                log("检测飞牛 API：" + msg)
+                self._send(json.dumps({"ok": True, "msg": msg, "items": total, "files": len(all_files),
+                                       "recent": len(recent_files or [])},
                                       ensure_ascii=False), "application/json; charset=utf-8")
                 return
             if not cfg.get("service_enabled", True) and self.path in ("/api/scan", "/api/fetch"):
