@@ -109,6 +109,28 @@ def split_episode(name):
     return stem, "", None
 
 
+def classify_category(lib, names=None):
+    """把影视库/条目归类为 电影 / 电视剧 / 综艺 / 动漫 / 其他"""
+    s = str(lib or "").strip()
+    low = s.lower()
+    if any(k in s for k in ("综艺", "真人秀", "脱口秀", "晚会", "访谈")) or "variety" in low:
+        return "综艺"
+    if any(k in s for k in ("电影", "短片")) or "movie" in low or "film" in low:
+        return "电影"
+    if any(k in s for k in ("动漫", "动画", "番剧")) or "anime" in low:
+        return "动漫"
+    if any(k in s for k in ("电视剧", "剧集", "连续剧", "短剧", "美剧", "韩剧", "日剧", "英剧", "港剧", "台剧", "怀旧")) or low in ("tv", "tv series"):
+        return "电视剧"
+    text = " ".join(str(x) for x in (names or []))
+    if re.search(r"第\s*\d+\s*期", text) or re.search(r"(?i)variety|脱口秀|真人秀|综艺", text):
+        return "综艺"
+    if re.search(r"(?i)S\d{1,2}\s*E\d{1,4}|第\s*\d+\s*[集话]", text):
+        return "电视剧"
+    if len(names or []) == 1 and not re.search(r"(?i)S\d{1,2}\s*E\d{1,4}", text):
+        return "电影"
+    return "其他"
+
+
 def group_done(items):
     """把已完成任务按 (影视库, 剧名) 分组，组内按集数倒序"""
     groups, order = {}, []
@@ -150,6 +172,7 @@ def group_done(items):
             eps.reverse()
         out.append({
             "key": g["key"], "lib": g["lib"], "series": g["series"],
+            "category": classify_category(g["lib"], [e.get("name", "") for e in eps]),
             "has_ep": g["has_ep"], "latest": g["latest"],
             "total": len(eps),
             "ok": sum(1 for e in eps if e["status"] in ("ok", "exists")),
@@ -707,37 +730,68 @@ def tencent_candidates(meta):
 
 
 def tencent_episodes(cid):
+    """腾讯剧集列表：长剧/年番按每 30 集一个 tab 分段，需要遍历 tabs 的 page_context 取全部集数"""
     url = ("https://pbaccess.video.qq.com/trpc.universal_backend_service.page_server_rpc.PageServer/"
            "GetPageData?video_appid=3000010&vplatform=2")
-    eps, next_ctx, last_id = [], "", ""
-    for _ in range(6):
-        page = {"page_type": "detail_operation", "page_id": "vsite_episode_list", "id_type": "1",
-                "page_size": "100", "cid": cid, "lid": "0", "req_from": "web_mobile"}
-        if next_ctx:
-            page["page_context"] = next_ctx
-        d = http_post_json(url, {"has_cache": 1, "page_params": page}, headers=TENCENT_HEADERS, timeout=25)
-        try:
-            arr = d["data"]["module_list_datas"][0]["module_datas"][0]["item_data_lists"]["item_datas"]
-        except Exception:
-            break
-        items = []
-        for x in (arr or []):
+    eps, seen = [], set()
+
+    def add_items(arr):
+        for x in arr or []:
             p = x.get("item_params") or {}
-            t = str(p.get("title") or "")
             if not p.get("vid") or p.get("is_trailer") == "1":
                 continue
+            t = str(p.get("title") or "")
             if any(w in t for w in ("直拍", "彩蛋", "直播回顾")):
                 continue
-            items.append(p)
-        if not items or items[-1].get("vid") == last_id:
+            vid = str(p.get("vid"))
+            if vid in seen:
+                continue
+            seen.add(vid)
+            eps.append(p)
+
+    def fetch(page):
+        d = http_post_json(url, {"has_cache": 1, "page_params": page}, headers=TENCENT_HEADERS, timeout=25)
+        data = d.get("data") or {}
+        mld = data.get("module_list_datas") or []
+        md = ((mld[0].get("module_datas") or [{}])[0]) if mld else {}
+        arr = (md.get("item_data_lists") or {}).get("item_datas") or []
+        return md, arr
+
+    base = {"page_type": "detail_operation", "page_id": "vsite_episode_list", "id_type": "1",
+            "page_size": "30", "cid": cid, "lid": "0", "req_from": "web_mobile"}
+    md, arr = fetch(base)
+    add_items(arr)
+    tabs = []
+    try:
+        tabs = json.loads((md.get("module_params") or {}).get("tabs") or "[]")
+    except Exception:
+        tabs = []
+    if isinstance(tabs, list) and len(tabs) > 1:
+        for t in tabs:
+            if not isinstance(t, dict) or t.get("selected") or not t.get("page_context"):
+                continue
+            page = dict(base)
+            page["page_context"] = t["page_context"]
+            _md2, arr2 = fetch(page)
+            add_items(arr2)
+        return eps
+    # 无分段 tabs 的普通剧集：沿用翻页逻辑兜底
+    next_ctx, last_id = "", ""
+    for _ in range(6):
+        if next_ctx:
+            page = dict(base)
+            page["page_size"] = "100"
+            page["page_context"] = next_ctx
+            _md2, arr = fetch(page)
+            add_items(arr)
+        if not arr or len(arr) < 100:
             break
-        eps.extend(items)
-        last_id = items[-1].get("vid")
-        if len(arr or []) == 100:
-            begin = len(eps) + 1
-            next_ctx = "episode_begin=%d&episode_end=%d&episode_step=100" % (begin, begin + 99)
-        else:
+        last = (arr[-1].get("item_params") or {}).get("vid")
+        if not last or last == last_id:
             break
+        last_id = last
+        begin = len(eps) + 1
+        next_ctx = "episode_begin=%d&episode_end=%d&episode_step=100" % (begin, begin + 99)
     return eps
 
 
@@ -2441,6 +2495,17 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .epmeta{font-size:11.5px;color:#64748b;font-variant-numeric:tabular-nums}
 .st{font-size:11px;padding:2px 9px;border-radius:99px;font-weight:700;white-space:nowrap}
 .empty{color:#94a3b8;text-align:center;padding:44px 0;font-size:13px}
+.cat{margin-bottom:12px}
+.cat:last-child{margin-bottom:0}
+.cathead{display:flex;align-items:center;gap:8px;padding:8px 12px;background:linear-gradient(90deg,#e8f1ff,#f4f8ff);border:1px solid #d5e4fb;border-radius:10px;font-size:13px;font-weight:800;color:#1d4ed8;cursor:pointer;user-select:none;transition:background .15s}
+.cathead:hover{background:linear-gradient(90deg,#dbeaff,#eaf2ff)}
+.cat .cathead .caret{transform:rotate(90deg);color:#3b82f6}
+.cat.collapsed .cathead .caret{transform:none}
+.catname{letter-spacing:.5px;white-space:nowrap}
+.catcount{font-size:11px;font-weight:700;background:#fff;color:#1d4ed8;border:1px solid #cddffb;padding:1px 8px;border-radius:99px;white-space:nowrap}
+.catmeta{margin-left:auto;font-size:11.5px;font-weight:500;color:#5b7bb5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cat.collapsed .catbody{display:none}
+.catbody{margin:7px 0 0 9px;padding-left:9px;border-left:2px solid #dbe7fb}
 @media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}}
 </style></head><body>
 <div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><span class="tag">fnOS · Emby · PotPlayer</span></div>
@@ -2505,7 +2570,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 </div></div>
 
 <script>
-let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set();
+let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set(), closedCats=new Set();
 function chosen(){return Array.from(document.querySelectorAll('.lib input:checked')).map(x=>x.value);}
 function setServiceUI(on){
   if(serviceEnabled===on && document.getElementById('svcBadge').textContent===(on?'运行中':'已暂停'))return;
@@ -2578,25 +2643,40 @@ function renderDone(d){
   const st=el.scrollTop;
   const gs=d.done_groups||[];
   if(!gs.length){el.innerHTML='<div class="empty">暂无已完成记录</div>';return;}
+  const ORDER=['电影','电视剧','综艺','动漫','其他'];
+  const cats={};
+  gs.forEach(g=>{const c=ORDER.includes(g.category)?g.category:'其他';(cats[c]=cats[c]||[]).push(g);});
   let html='';
-  gs.forEach(g=>{
-    if(!g.has_ep){
-      const e=(g.episodes||[])[0]||{};
-      html+='<div class="taskrow" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+esc((g.lib?g.lib+' / ':'')+(e.name||g.series))+(e.count?' <span style="color:#6b7280">('+e.count+'条)</span>':'')+'</div>';
-      return;
-    }
-    const open=openGroups.has(g.key);
-    const badge=g.ok===g.total?'<span class="st ok">已完成</span>':'<span class="st part">'+g.ok+'/'+g.total+' 成功</span>';
-    const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
-    html+='<div class="grp'+(open?' open':'')+'" data-key="'+esc(g.key)+'">'+
-      '<div class="grphead" data-key="'+esc(g.key)+'"><span class="caret">▶</span>'+badge+
-      '<span class="grpname">'+esc((g.lib?g.lib+' / ':'')+g.series)+'</span>'+
-      '<span class="grpmeta">'+g.total+' 集 · '+g.comments+' 条</span></div>'+
-      '<div class="eps">'+eps+'</div></div>';
+  ORDER.forEach(cat=>{
+    const list=cats[cat];if(!list||!list.length)return;
+    let inner='';
+    list.forEach(g=>{
+      if(!g.has_ep){
+        const e=(g.episodes||[])[0]||{};
+        inner+='<div class="taskrow" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+esc(e.name||g.series)+(e.count?' <span style="color:#6b7280">('+e.count+'条)</span>':'')+'</div>';
+        return;
+      }
+      const open=openGroups.has(g.key);
+      const badge=g.ok===g.total?'<span class="st ok">已完成</span>':'<span class="st part">'+g.ok+'/'+g.total+' 成功</span>';
+      const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
+      inner+='<div class="grp'+(open?' open':'')+'" data-key="'+esc(g.key)+'">'+
+        '<div class="grphead" data-key="'+esc(g.key)+'"><span class="caret">▶</span>'+badge+
+        '<span class="grpname">'+esc(g.series)+'</span>'+
+        '<span class="grpmeta">'+g.total+' 集 · '+g.comments+' 条</span></div>'+
+        '<div class="eps">'+eps+'</div></div>';
+    });
+    const epsTotal=list.reduce((a,g)=>a+g.total,0), cmt=list.reduce((a,g)=>a+g.comments,0);
+    const collapsed=closedCats.has(cat);
+    html+='<div class="cat'+(collapsed?' collapsed':'')+'" data-cat="'+esc(cat)+'">'+
+      '<div class="cathead" data-cat="'+esc(cat)+'"><span class="caret">▶</span><span class="catname">'+esc(cat)+'</span>'+
+      '<span class="catcount">'+list.length+' 部</span><span class="catmeta">'+epsTotal+' 集 · '+cmt+' 条</span></div>'+
+      '<div class="catbody">'+inner+'</div></div>';
   });
   el.innerHTML=html;el.scrollTop=st;
 }
 document.getElementById('doneList').addEventListener('click',e=>{
+  const ch=e.target.closest('.cathead');
+  if(ch){const c=ch.dataset.cat;if(closedCats.has(c))closedCats.delete(c);else closedCats.add(c);if(lastStatus)renderDone(lastStatus);return;}
   const h=e.target.closest('.grphead');if(!h)return;
   const k=h.dataset.key;
   if(openGroups.has(k))openGroups.delete(k);else openGroups.add(k);
