@@ -44,6 +44,7 @@ LOG_LOCK = threading.Lock()
 SCAN_LOCK = threading.Lock()
 SCAN_STOP = threading.Event()
 WEB_STATE = {"running": False, "restyle_running": False}
+LAST_DISCOVER = {"ts": 0.0, "mode": "local", "api": False, "api_files": 0, "queued": 0}
 TASK_LOCK = threading.Lock()
 CACHE_LOCK = threading.RLock()   # 保护 cache / META，避免多线程下载时 "dictionary changed size during iteration"
 TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
@@ -331,6 +332,91 @@ def fnos_connect(base, username, password):
     if missing:
         msg += "（注意：未找到挂载目录，请在 Docker 中把飞牛媒体目录挂载到相同路径）"
     return True, msg, mapping, token
+
+
+
+def fnos_api_get(cfg, method, path, body=None):
+    """带登录态调用飞牛影视接口；token 失效时用已保存的账号密码自动重新登录一次"""
+    fn = cfg.get("fnos") or {}
+    base = str(fn.get("base") or "").strip()
+    if not base or not fn.get("username"):
+        return None, "未配置飞牛连接"
+    if not base.startswith(("http://", "https://")):
+        base = "http://" + base
+    token = fn.get("token") or ""
+    j, err = fnos_call(base, method, path, body=body, token=token)
+    if not err and isinstance(j, dict) and j.get("code") in (0, None):
+        return j, ""
+    pwd = fn.get("password") or ""
+    if pwd:
+        ok, _msg, _mapping, new_token = fnos_connect(base, fn.get("username"), pwd)
+        if ok and new_token:
+            fn["token"] = new_token
+            fn["connected"] = True
+            try:
+                save_config(CONFIG_PATH, cfg)
+            except Exception:
+                pass
+            j, err = fnos_call(base, method, path, body=body, token=new_token)
+            if not err and isinstance(j, dict) and j.get("code") in (0, None):
+                return j, ""
+    msg = err
+    if not msg and isinstance(j, dict):
+        msg = str(j.get("msg") or j.get("message") or "飞牛接口返回异常")
+    return None, msg or "飞牛接口不可用"
+
+
+def fnos_discover(cfg, names, recent_days=None):
+    """调用飞牛影视 API 发现所选影视库新增/变更的视频文件。
+    返回 (paths, err)：paths 为 None 表示 API 未启用或不可用（调用方回退本地目录扫描）。
+    判定依据是飞牛入库记录里的文件 create_time（而非本地文件 mtime），可发现保留旧时间戳的新入库文件。
+    """
+    fn = cfg.get("fnos") or {}
+    if not (fn.get("base") and fn.get("username") and fn.get("password")):
+        return None, "未配置飞牛账号"
+    j, err = fnos_api_get(cfg, "POST", "/v/api/v1/item/list", {"page": 1, "page_size": 500})
+    if not j:
+        return None, err
+    data = j.get("data") or {}
+    items = list(data.get("list") or [])
+    total = int(data.get("total") or len(items))
+    page = 1
+    while len(items) < total and page < 30:
+        page += 1
+        jj, _e2 = fnos_api_get(cfg, "POST", "/v/api/v1/item/list", {"page": page, "page_size": 500})
+        more = ((jj or {}).get("data") or {}).get("list") or []
+        if not more:
+            break
+        items.extend(more)
+    want = set(str(x) for x in (names or []))
+    if not want:
+        return [], ""
+    cut_ms = (time.time() - recent_days * 86400) * 1000 if recent_days else None
+    found = {}
+    for it in items:
+        if str(it.get("ancestor_name") or "") not in want:
+            continue
+        guid = it.get("guid")
+        if not guid:
+            continue
+        jf, _ef = fnos_api_get(cfg, "GET", "/v/api/v1/media/itemfile/%s" % guid)
+        if not jf:
+            continue
+        for f in (jf.get("data") or []):
+            p = str(f.get("file_path") or "").strip()
+            if not p or os.path.splitext(p)[1].lower() not in VIDEO_EXT:
+                continue
+            if not os.path.isfile(p):
+                continue
+            if cut_ms is not None:
+                try:
+                    ct = float(f.get("create_time"))
+                except (TypeError, ValueError):
+                    ct = os.stat(p).st_mtime * 1000
+                if ct < cut_ms:
+                    continue
+            found[os.path.normpath(p)] = True
+    return sorted(found.keys()), ""
 
 
 def dandan_verify(dcfg):
@@ -2089,11 +2175,26 @@ def process_tracked(path, cfg, cache, force):
 def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
     names, dirs = resolve_libs(cfg, libs)
     log("目标影视库: %s" % (", ".join(names) if names else "无"))
-    videos = scan_videos(dirs)
+    local_videos = scan_videos(dirs)
     if recent_days:
         cutoff = time.time() - recent_days * 86400
-        videos = [p for p in videos if os.stat(p).st_mtime >= cutoff]
-    log("扫描到 %d 个视频文件%s" % (len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
+        local_recent = [p for p in local_videos if os.stat(p).st_mtime >= cutoff]
+    else:
+        local_recent = local_videos
+    api_paths, api_err = fnos_discover(cfg, names, recent_days)
+    api_ok = api_paths is not None
+    if api_ok:
+        videos = sorted(set(local_recent) | set(api_paths))
+        log("检测新增：飞牛 API 入库记录 %d 个 + 本地目录（%s）%d 个，合并去重 %d 个视频" % (
+            len(api_paths), ("最近 %d 天" % recent_days) if recent_days else "全量",
+            len(local_recent), len(videos)))
+    else:
+        videos = local_recent
+        log("检测新增：飞牛 API 不可用（%s），回退本地目录扫描 %d 个视频%s" % (
+            api_err, len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
+    LAST_DISCOVER.update({"ts": time.time(), "mode": "fnos_api+local" if api_ok else "local",
+                          "api": api_ok, "api_files": len(api_paths or []), "queued": len(videos),
+                          "recent_days": recent_days})
     if limit:
         videos = videos[:limit]
     with TASK_LOCK:
@@ -2188,6 +2289,7 @@ def make_handler(cfg, cache, state):
                     "completed": done_snap, "completed_total": done_total,
                     "done_groups": done_groups,
                     "workers": worker_limit(cfg),
+                    "discover": dict(LAST_DISCOVER),
                     "running": state["running"], "restyle_running": state["restyle_running"],
                     "service_enabled": cfg.get("service_enabled", True),
                     "cached": len(items), "ass_files": sum(x["ass"] for x in libs),
@@ -2436,6 +2538,7 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
     '<div class="stat-item"><span>弹幕总数</span><b>'+d.comments+'</b></div>'+
     '<div class="stat-item"><span>下载状态</span><b>'+(d.running?'运行中':'空闲')+'</b></div>'+
     '<div class="stat-item"><span>重排状态</span><b>'+(d.restyle_running?'进行中':'空闲')+'</b></div>'+
+    '<div class="stat-item"><span>新增检测</span><b>'+((d.discover&&d.discover.api)?('飞牛API + 本地'):'本地目录')+'</b></div>'+
     '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
