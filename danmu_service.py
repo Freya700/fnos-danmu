@@ -1,0 +1,1685 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""飞牛影视独立弹幕下载器（零第三方依赖，仅调用系统 curl）
+
+功能：
+  扫描媒体目录 -> 解析片名/季集 -> 从爱奇艺 / B站 / 弹弹play(可选) 匹配并下载弹幕
+  -> 生成与视频同名的 ASS 外挂弹幕字幕，供飞牛影视 / Emby / PotPlayer 等加载
+
+用法示例：
+  python danmu_service.py --scan --limit 20
+  python danmu_service.py --file "/vol2/1000/media/download/animation/仙逆.S01E172.mp4"
+  python danmu_service.py --title 武林外传 --ep 1 --out ./test.ass
+  python danmu_service.py --daemon --interval 3600 --web 0.0.0.0:8099
+"""
+
+import argparse
+import base64
+import concurrent.futures
+import difflib
+import gzip
+import hashlib
+import html
+import http.server
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import zlib
+from collections import deque
+
+VIDEO_EXT = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".flv", ".wmv", ".webm", ".m4v", ".rmvb", ".iso"}
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+BAD_WORDS = ["解说", "混剪", "剪辑", "预告", "花絮", "片段", "合集", "盘点", "速看",
+             "一口气", "吐槽", "鬼畜", "配音", "二创", "reaction", "reaction", "短片", "录屏", "reaction"]
+
+LOG_LINES = deque(maxlen=300)
+LOG_LOCK = threading.Lock()
+SCAN_LOCK = threading.Lock()
+SCAN_STOP = threading.Event()
+WEB_STATE = {"running": False, "restyle_running": False}
+TASK_LOCK = threading.Lock()
+TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
+TASK_DONE = deque(maxlen=300)  # 最近完成的视频任务
+META = {}
+META_TTL = 21600
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S") + " " + str(msg)
+    with LOG_LOCK:
+        LOG_LINES.append(line)
+    print(line, flush=True)
+    return line
+
+
+def load_config(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_config(path, cfg):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp, 0o600)  # 配置中含 NAS / 弹弹play 凭证
+    except Exception:
+        pass
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- HTTP ----
+
+def http_bytes(url, referer=None, headers=None, timeout=25):
+    """用 curl 发起请求（兼容性/抗指纹优于 urllib），返回解压后的 bytes"""
+    cmd = ["curl", "-s", "-L", "--compressed", "-m", str(timeout), "-H", "User-Agent: " + UA]
+    if referer:
+        cmd += ["-H", "Referer: " + referer]
+    for h in (headers or []):
+        cmd += ["-H", h]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+    except Exception as e:
+        log("HTTP 失败 %s: %s" % (url[:120], e))
+        return b""
+    data = p.stdout
+    if data[:2] == b"\x1f\x8b":
+        try:
+            data = gzip.decompress(data)
+        except Exception:
+            pass
+    return data
+
+
+def http_json(url, referer=None, headers=None, timeout=25):
+    raw = http_bytes(url, referer, headers, timeout)
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return {}
+
+
+# ------------------------------------------------------- 飞牛影视连接 ----
+
+FNOS_SECRET = "NDzZTVxnRKP8Z0jXg1VAMonaG8akvh"
+FNOS_APIKEY = "16CCEB3D-AB42-077D-36A1-F355324E4237"
+
+
+def fnos_call(base, method, path, body=None, token=None, timeout=12):
+    """按飞牛 Web 客户端 authx 签名调用 /v/api/v1 接口"""
+    base = str(base or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        return {}, "地址需以 http:// 或 https:// 开头"
+    method = method.upper()
+    if method == "GET":
+        o = hashlib.md5(b"").hexdigest()
+        data = None
+    else:
+        a = json.dumps(body, ensure_ascii=False, separators=(",", ":")) if body is not None else ""
+        o = hashlib.md5(a.encode("utf-8")).hexdigest()
+        data = a.encode("utf-8")
+    nonce = str(random.randint(100000, 999999))
+    ts = str(int(time.time() * 1000))
+    raw = "_".join([FNOS_SECRET, path, nonce, ts, o, FNOS_APIKEY])
+    authx = "nonce=%s&timestamp=%s&sign=%s" % (nonce, ts, hashlib.md5(raw.encode("utf-8")).hexdigest())
+    cmd = ["curl", "-s", "-m", str(timeout), "-X", method,
+           "-H", "authx: " + authx, "-H", "X-Trim-Client: web",
+           "-H", "X-Trim-Client-Version: 640"]
+    if data is not None:
+        cmd += ["-H", "content-type: application/json", "--data-binary", "@-"]
+    if token:
+        cmd += ["-H", "Authorization: " + token]
+    cmd.append(base + path)
+    try:
+        p = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout + 5)
+    except Exception as e:
+        return {}, "无法连接飞牛服务器：%s" % e
+    txt = p.stdout.decode("utf-8", "replace")
+    try:
+        j = json.loads(txt)
+    except Exception:
+        return {}, "飞牛接口未返回有效 JSON（请检查地址与端口，须填到 :5666）"
+    return j, ""
+
+
+def fnos_connect(base, username, password):
+    """验证飞牛账号密码并读取媒体库映射；返回 (ok, msg, libraries, token)"""
+    j, err = fnos_call(base, "POST", "/v/api/v1/login",
+                       body={"username": username, "password": password})
+    if err:
+        return False, err, {}, ""
+    data = j.get("data") if isinstance(j, dict) else None
+    token = data.get("token") if isinstance(data, dict) else None
+    if not token:
+        msg = (j.get("msg") or j.get("message")) if isinstance(j, dict) else ""
+        return False, "登录失败：%s" % (msg or "账号或密码错误"), {}, ""
+    j2, err2 = fnos_call(base, "GET", "/v/api/v1/mdb/list", token=token)
+    if err2:
+        return False, "登录成功，但读取媒体库失败：%s" % err2, {}, token
+    libs = j2.get("data") if isinstance(j2, dict) else None
+    if not isinstance(libs, list):
+        return False, "登录成功，但媒体库列表格式异常：%s" % (j2.get("msg") if isinstance(j2, dict) else ""), {}, token
+    mapping = {}
+    for lib in libs:
+        name = lib.get("name") if isinstance(lib, dict) else None
+        dirs = lib.get("dir_list") if isinstance(lib, dict) else None
+        if name and isinstance(dirs, list) and dirs:
+            mapping[name] = str(dirs[0]).rstrip("/")
+    if not mapping:
+        return False, "登录成功，但该账号下没有可用媒体库", {}, token
+    missing = [d for d in mapping.values() if not os.path.isdir(d)]
+    msg = "登录成功，已读取 %d 个影视库：%s" % (len(mapping), "、".join(mapping.keys()))
+    if missing:
+        msg += "（注意：未找到挂载目录，请在 Docker 中把飞牛媒体目录挂载到相同路径）"
+    return True, msg, mapping, token
+
+
+def dandan_verify(dcfg):
+    """实际调用弹弹play 接口校验 AppId / AppSecret 签名"""
+    app_id, app_secret = dcfg.get("app_id", "").strip(), dcfg.get("app_secret", "").strip()
+    if not app_id or not app_secret:
+        return False, "请先填写完整的 AppId 和 AppSecret"
+    if not re.fullmatch(r"\d{4,12}", app_id):
+        return False, "AppId 是开发者中心的数字编号，不是弹弹play 网站账号；请到 dev.dandanplay.com 创建应用获取"
+    if len(app_secret) < 16:
+        return False, "AppSecret 是开发者中心分配的长密钥，不是网站登录密码；请到 dev.dandanplay.com 创建应用获取"
+    path = "/api/v2/search/episodes"
+    q = urllib.parse.urlencode({"anime": "武林外传", "episode": 1})
+    url = "https://api.dandanplay.net" + path + "?" + q
+    cmd = ["curl", "-s", "-m", "12", "-i", "-H", "User-Agent: " + UA]
+    for h in dandan_headers(path, dcfg):
+        cmd += ["-H", h]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=17)
+    except Exception as e:
+        return False, "无法连接弹弹play：%s" % e
+    head, _, body = p.stdout.partition(b"\r\n\r\n")
+    htxt = head.decode("utf-8", "replace")
+    m = re.search(r"HTTP/\S+\s+(\d{3})", htxt)
+    code = int(m.group(1)) if m else 0
+    eh = re.search(r"(?i)X-Error-Message:\s*([^\r\n]+)", htxt)
+    if code == 200:
+        try:
+            j = json.loads(body.decode("utf-8", "replace"))
+        except Exception:
+            return False, "弹弹play 返回异常响应，凭证未启用"
+        if isinstance(j, dict) and isinstance(j.get("animes"), list):
+            return True, "凭证验证成功，已启用弹弹play"
+        detail = j.get("message") if isinstance(j, dict) else ""
+        return False, "凭证验证失败：%s" % (detail or "未知错误")
+    if code in (401, 403):
+        return False, "凭证验证失败：%s（请检查 AppId / AppSecret）" % (
+            eh.group(1).strip() if eh else "签名无效或凭证错误")
+    if code:
+        return False, "弹弹play 返回 HTTP %d，凭证未启用" % code
+    return False, "无法连接弹弹play（网络超时或被拦截），凭证未启用"
+
+
+# ------------------------------------------------------------ 文件名解析 ----
+
+def clean_title(raw):
+    # 方括号/书名号内的中文常是影片中文名（如 [末世行者]The.Dog.Stars...）
+    for b in re.findall(r"[\[【]([^\]】]*)[\]】]", raw):
+        if re.search(r"[\u4e00-\u9fff]", b):
+            return b.strip(" -:：.")
+    s = re.sub(r"[\[\(（【][^\]\)）】]*[\]\)）】]", " ", raw)
+    s = re.sub(r"(?i)\bS\d{1,2}\s*E\d{1,4}\b.*$", "", s)
+    s = re.sub(r"(?i)\b(?:19|20)\d{2}\b", " ", s)
+    s = re.sub(r"[_\-\s]+", ".", s)
+    parts = [p.strip() for p in s.split(".") if p.strip()]
+    tech = re.compile(
+        r"(?i)^(2160p|1080p|720p|480p|4k|uhd|hdr|dv|web-?dl|web|bluray|blu-?ray|remux|"
+        r"h\.?264|h\.?265|x264|x265|hevc|avc|aac\d?(\.\d)?|dts.*|truehd|atmos|ac3|"
+        r"flac|mp4|mkv|ts|chs|cht|gb|big5|mweb|ailmweb|carpt|tx|frds|chr|media|"
+        r"中字|国配|粤语|国语|简繁|无水印|超清|高清|全集|完结|season\s*\d+|episode\s*\d+)$")
+    parts = [p for p in parts if not tech.match(p)]
+    chinese = [p for p in parts if re.search(r"[\u4e00-\u9fff]", p)]
+    if chinese:
+        # 取第一段连续中文，并去掉末尾英文残留
+        first = chinese[0]
+        m = re.search(r"[\u4e00-\u9fff][\u4e00-\u9fff0-9·:：!！?？\- ]*", first)
+        return (m.group(0) if m else first).strip(" -:：.")
+    return parts[0] if parts else ""
+
+
+def parse_media(path, aliases=None):
+    stem = os.path.splitext(os.path.basename(path))[0]
+    parent = os.path.basename(os.path.dirname(path))
+    m = re.search(r"(?i)\bS(\d{1,2})\s*E(\d{1,4})\b", stem)
+    season, episode = (int(m.group(1)), int(m.group(2))) if m else (1, None)
+    if episode is None:
+        m2 = re.search(r"第\s*(\d{1,4})\s*集", stem)
+        if m2:
+            episode = int(m2.group(1))
+        else:
+            m3 = re.search(r"(?i)(?:\b|\.)(?:E|EP)\s*(\d{1,4})(?:\b|\.)", stem)
+            if m3:
+                episode = int(m3.group(1))
+    ym = re.search(r"(?:\(|（|\.|^)(19\d{2}|20[0-2]\d)(?:\)|）|\.|_|$)", stem)
+    year = int(ym.group(1)) if ym else None
+    title = clean_title(stem)
+    if not title or not re.search(r"[\u4e00-\u9fff]", title):
+        t2 = clean_title(parent)
+        if t2 and re.search(r"[\u4e00-\u9fff]", t2):
+            title = t2
+    for k, v in (aliases or {}).items():
+        if k.lower() in stem.lower() or k.lower() in title.lower():
+            title = v
+            break
+    is_movie = episode is None and not re.search(r"(?i)\bS\d{1,2}\b", stem)
+    return {"title": title, "season": season, "episode": episode, "year": year, "is_movie": is_movie}
+
+
+def similarity(a, b):
+    if not a or not b:
+        return 0.0
+    a, b = a.lower(), b.lower()
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    if a == b:
+        return 1.0
+    if a in b or b in a:
+        return max(ratio, 0.78 * min(len(a), len(b)) / max(len(a), len(b)) + 0.2)
+    return ratio
+
+
+def has_bad(title):
+    t = title.lower()
+    return any(w in t for w in BAD_WORDS)
+
+
+# --------------------------------------------------------------- 爱奇艺 ----
+
+def iqiyi_candidates(title):
+    url = "https://search.video.iqiyi.com/o?if=html5&key=" + urllib.parse.quote(title)
+    d = http_json(url)
+    data = d.get("data")
+    if not isinstance(data, dict):
+        return []
+    out = []
+    for doc in (data.get("docinfos") or []):
+        a = doc.get("albumDocInfo") or {}
+        meta = a.get("video_lib_meta") or {}
+        aid = meta.get("qipu_id") or a.get("albumId")
+        if not aid:
+            continue
+        sc = similarity(title, a.get("albumTitle", ""))
+        channel = a.get("channel", "")
+        if not meta:
+            sc -= 0.30  # 片花/剪辑
+        if any(k in channel for k in ("电视剧", "动漫", "电影", "少儿", "纪录片")):
+            sc += 0.12
+        if has_bad(a.get("albumTitle", "")):
+            sc -= 0.4
+        out.append((sc, str(aid), a.get("albumTitle", ""), channel, a.get("videoinfos") or []))
+    out.sort(key=lambda x: -x[0])
+    return out[:6]
+
+
+def iqiyi_episode_list(aid):
+    url = "https://pcw-api.iqiyi.com/albums/album/avlistinfo?aid=%s&page=1&size=999&callback=" % aid
+    d = http_json(url)
+    data = d.get("data")
+    if not isinstance(data, dict):
+        return []
+    return data.get("epsodelist") or []
+
+
+def iqiyi_danmu(tvid, max_pages=40, delay=0.25):
+    comments = []
+    path_part = "%s/%s" % (str(tvid)[-4:-2], str(tvid)[-2:])
+    for page in range(1, max_pages + 1):
+        url = "https://cmts.iqiyi.com/bullet/%s/%s_300_%d.z" % (path_part, tvid, page)
+        raw = http_bytes(url, referer="https://www.iqiyi.com/")
+        if not raw:
+            break
+        try:
+            xml = zlib.decompress(raw).decode("utf-8", "replace")
+        except Exception:
+            break
+        entries = re.findall(r"<bulletInfo>(.*?)</bulletInfo>", xml, re.S)
+        if not entries:
+            break
+        for e in entries:
+            text = html.unescape((re.search(r"<content>(.*?)</content>", e, re.S) or [None, ""])[1]).strip()
+            tm = re.search(r"<showTime>([\d.]+)</showTime>", e)
+            if not text or not tm:
+                continue
+            color = (re.search(r"<color>([0-9a-fA-F]{6})</color>", e) or [None, "ffffff"])[1]
+            pos = (re.search(r"<position>(\d+)</position>", e) or [None, "0"])[1]
+            comments.append({"time": float(tm.group(1)), "text": text, "color": color, "mode": int(pos)})
+        if delay:
+            time.sleep(delay)
+    return comments
+
+
+def fetch_iqiyi(meta, cfg):
+    delay = cfg.get("request_delay", 0.4)
+    mk = "iqiyi:" + meta["title"]
+    cached = META.get(mk)
+    if cached and time.time() - cached.get("ts", 0) < META_TTL:
+        eps_map = cached.get("eps") or {}
+        if not eps_map:
+            return [], ""
+        tvid = eps_map.get("movie") if meta["is_movie"] else eps_map.get(str(meta["episode"]))
+        if tvid:
+            comments = iqiyi_danmu(tvid, delay=delay)
+            if len(comments) >= cfg.get("min_comments", 10):
+                log("  爱奇艺命中(缓存): %s 第%s集 (%d 条)" % (meta["title"], meta["episode"], len(comments)))
+                return comments, "iqiyi:%s:%s" % (cached.get("aid"), tvid)
+            return [], ""
+    found_eps, chosen_aid, chosen_eps, chosen_title = {}, "", [], ""
+    for sc, aid, album_title, channel, videoinfos in iqiyi_candidates(meta["title"]):
+        if sc < 0.25:
+            continue
+        eps = iqiyi_episode_list(aid)
+        if not eps:
+            eps = [v for v in videoinfos if v.get("tvId")]
+        if not eps:
+            continue
+        found_eps = {str(e.get("order") or e.get("itemNumber")): e.get("tvId")
+                     for e in eps if (e.get("order") or e.get("itemNumber")) and e.get("tvId")}
+        if found_eps:
+            chosen_aid, chosen_eps, chosen_title = aid, eps, album_title
+            break
+    if not found_eps:
+        META[mk] = {"ts": time.time(), "eps": {}}
+        return [], ""
+    ep = meta["episode"]
+    if meta["is_movie"] or ep is None:
+        chosen = chosen_eps[0]
+    else:
+        chosen = None
+        for e in chosen_eps:
+            if str(e.get("order") or e.get("itemNumber")) == str(ep):
+                chosen = e
+                break
+        if chosen is None:
+            for e in chosen_eps:
+                if re.search(r"第\s*0*%d\s*[集话]" % ep, str(e.get("name") or e.get("itemTitle") or "")):
+                    chosen = e
+                    break
+        if chosen is None and 1 <= ep <= len(chosen_eps):
+            chosen = chosen_eps[ep - 1]
+    if chosen is None:
+        META[mk] = {"ts": time.time(), "eps": found_eps, "aid": chosen_aid}
+        return [], ""
+    if meta["is_movie"]:
+        found_eps["movie"] = chosen["tvId"]
+    META[mk] = {"ts": time.time(), "eps": found_eps, "aid": chosen_aid}
+    comments = iqiyi_danmu(chosen["tvId"], delay=delay)
+    if len(comments) >= cfg.get("min_comments", 10):
+        log("  爱奇艺命中: %s / %s (tvId=%s, %d 条)" % (chosen_title, chosen.get("name", ""), chosen["tvId"], len(comments)))
+        return comments, "iqiyi:%s:%s" % (chosen_aid, chosen["tvId"])
+    return [], ""
+
+
+# ---------------------------------------------------------------- B 站 ----
+
+def bilibili_candidates(meta):
+    title, ep = meta["title"], meta["episode"]
+    if ep and not meta["is_movie"]:
+        kws = ["%s 第%d集" % (title, ep), title]
+    elif meta["is_movie"]:
+        kws = [title + " 电影", title]
+    else:
+        kws = [title]
+    videos, seen_bvid = [], set()
+    for kw in kws:
+        d = http_json("https://api.bilibili.com/x/web-interface/search/all/v2?" +
+                      urllib.parse.urlencode({"keyword": kw}))
+        for block in (d.get("data", {}).get("result") or []):
+            if block.get("result_type") == "video":
+                for x in (block.get("data") or []):
+                    if x.get("bvid") and x["bvid"] not in seen_bvid:
+                        seen_bvid.add(x["bvid"])
+                        videos.append(x)
+        time.sleep(0.2)
+    out = []
+    for x in videos:
+        t = html.unescape(re.sub(r"<[^>]+>", "", x.get("title", "")))
+        sc = similarity(title, t) * 0.7
+        if ep is not None and (str(ep) in t or "第%d集" % ep in t or "EP%d" % ep in t.upper()):
+            sc += 0.4
+        if has_bad(t):
+            sc -= 0.7
+        if re.search(r"\d+:\d+", str(x.get("duration", ""))):
+            sc += 0.03
+        out.append((sc, x.get("bvid"), t, x.get("duration")))
+    out.sort(key=lambda z: -z[0])
+    return out[:8]
+
+
+def bilibili_danmu(bvid, delay=0.3):
+    v = http_json("https://api.bilibili.com/x/web-interface/view?bvid=" + bvid)
+    data = v.get("data") or {}
+    cid = data.get("cid")
+    if not cid:
+        return []
+    xml = http_bytes("https://api.bilibili.com/x/v1/dm/list.so?oid=%s" % cid).decode("utf-8", "replace")
+    comments = []
+    for m in re.finditer(r'<d p="([^"]+)">(.*?)</d>', xml, re.S):
+        parts = m.group(1).split(",")
+        if len(parts) < 4:
+            continue
+        try:
+            tm = float(parts[0])
+            mode = int(parts[1])
+            color = int(parts[3])
+        except ValueError:
+            continue
+        text = html.unescape(m.group(2)).strip()
+        if not text:
+            continue
+        color_hex = "%02x%02x%02x" % ((color >> 16) & 255, (color >> 8) & 255, color & 255)
+        bmode = 1 if mode == 1 else (2 if mode == 4 else (0 if mode == 5 else 1))
+        comments.append({"time": tm, "text": text, "color": color_hex, "mode": bmode})
+    if delay:
+        time.sleep(delay)
+    return comments
+
+
+def fetch_bilibili(meta, cfg):
+    delay = cfg.get("request_delay", 0.4)
+    mk = "bili_miss:" + meta["title"]
+    cached = META.get(mk)
+    if cached and time.time() - cached < 1800:
+        return [], ""
+    for sc, bvid, title, dur in bilibili_candidates(meta):
+        if sc < 0.22 or not bvid:
+            continue
+        comments = bilibili_danmu(bvid, delay=delay)
+        if len(comments) >= cfg.get("min_comments", 10):
+            log("  B站命中: %s (%s, %d 条)" % (title[:60], bvid, len(comments)))
+            return comments, "bilibili:%s" % bvid
+        time.sleep(delay)
+    META[mk] = time.time()
+    return [], ""
+
+
+# ------------------------------------------------------------ 弹弹play ----
+
+def dandan_headers(path, dcfg):
+    app_id, app_secret = dcfg.get("app_id", ""), dcfg.get("app_secret", "")
+    ts = str(int(time.time()))
+    sig = base64.b64encode(hashlib.sha256((app_id + ts + path + app_secret).encode()).digest()).decode()
+    return ["X-AppId: " + app_id, "X-Timestamp: " + ts, "X-Signature: " + sig]
+
+
+def fetch_dandanplay(meta, cfg):
+    dcfg = cfg.get("dandanplay") or {}
+    if not dcfg.get("enabled") or not dcfg.get("app_id"):
+        return [], ""
+    delay = cfg.get("request_delay", 0.4)
+    path = "/api/v2/search/episodes"
+    q = urllib.parse.urlencode({"anime": meta["title"], "episode": meta["episode"] or 1})
+    d = http_json("https://api.dandanplay.net" + path + "?" + q, headers=dandan_headers(path, dcfg))
+    anime_list = d.get("animes") or []
+    best = None
+    for a in anime_list:
+        sc = similarity(meta["title"], a.get("animeTitle", ""))
+        for e in (a.get("episodes") or []):
+            if meta["episode"] is not None and str(e.get("episodeNumber")) != str(meta["episode"]):
+                continue
+            if best is None or sc > best[0]:
+                best = (sc, e.get("episodeId"), a.get("animeTitle", ""), e.get("episodeTitle", ""))
+        if meta["is_movie"] and anime_list:
+            e = (anime_list[0].get("episodes") or [{}])[0]
+            best = (sc, e.get("episodeId"), a.get("animeTitle", ""), e.get("episodeTitle", ""))
+            break
+    if not best or not best[1]:
+        return [], ""
+    ep_id = best[1]
+    cpath = "/api/v2/comment/%s" % ep_id
+    d2 = http_json("https://api.dandanplay.net%s?withRelated=true&chConvert=0" % cpath,
+                   headers=dandan_headers(cpath, dcfg))
+    comments = []
+    for c in (d2.get("comments") or []):
+        p = str(c.get("p", "")).split(",")
+        if not p:
+            continue
+        try:
+            tm = float(p[0])
+            mode = int(c.get("mode", 1))
+        except ValueError:
+            continue
+        rgb = int(c.get("color", 16777215))
+        color_hex = "%02x%02x%02x" % ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+        bmode = 1 if mode == 1 else (2 if mode == 4 else (0 if mode == 5 else 1))
+        comments.append({"time": tm, "text": c.get("text", ""), "color": color_hex, "mode": bmode})
+    if len(comments) >= cfg.get("min_comments", 10):
+        log("  弹弹play命中: %s / %s (%d 条)" % (best[2], best[3], len(comments)))
+        return comments, "dandanplay:%s" % ep_id
+    if delay:
+        time.sleep(delay)
+    return [], ""
+
+
+FETCHERS = {"iqiyi": fetch_iqiyi, "bilibili": fetch_bilibili, "dandanplay": fetch_dandanplay}
+
+
+# ----------------------------------------------------------- ASS 生成 ----
+
+def ass_time(sec):
+    sec = max(0.0, float(sec))
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return "%d:%02d:%05.2f" % (h, m, s)
+
+
+def ass_color(rgb):
+    if isinstance(rgb, int):
+        r, g, b = (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255
+    else:
+        s = str(rgb).lstrip("#")
+        if len(s) != 6:
+            return "&H00FFFFFF"
+        r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    return "&H00%02X%02X%02X" % (b, g, r)
+
+
+def escape_ass(text):
+    text = re.sub(r"[\r\n]+", " ", str(text))
+    text = text.replace("\\", "\\\\").replace("{", "｛").replace("}", "｝")
+    return text
+
+
+def ass_alpha(a):
+    opacity = max(0.1, min(1.0, float(a.get("opacity", 0.88))))
+    return "%02X" % int(round((1 - opacity) * 255))
+
+
+def lane_positions(count, res_y, margin=16):
+    """把可用高度均分为 count 条滚动轨道，行数变化时不会超出画面"""
+    count = max(1, min(48, int(count)))
+    step = max(18.0, (res_y - margin * 2) / float(count))
+    return [int(margin + i * step) for i in range(count)]
+
+
+def scroll_duration(width, speed, res_x):
+    """滚动穿越时长由速度决定：距离 / 速度"""
+    return max(1.0, min((res_x + width) / max(20.0, speed), 180.0))
+
+
+def build_ass(comments, cfg):
+    a = cfg.get("ass") or {}
+    font = a.get("font", "Microsoft YaHei")
+    size = max(16, int(a.get("font_size", 46)))
+    max_lines = max(1, int(a.get("max_lines", 12)))
+    dur = max(1.0, float(a.get("duration", 8.0)))
+    speed = max(20.0, float(a.get("speed", 220.0)))
+    top_lines = max(1, int(a.get("top_lines", 3)))
+    bottom_lines = max(1, int(a.get("bottom_lines", 3)))
+    res_x, res_y = 1920, 1080
+    alpha_hex = ass_alpha(a)
+    block = set(a.get("block_words") or [])
+    max_comments = int(a.get("max_comments", 20000))
+    ys = lane_positions(max_lines, res_y)
+    lane_free = [0.0] * max_lines
+    top_lane = [0.0] * top_lines
+    bottom_lane = [0.0] * bottom_lines
+
+    comments = sorted(comments, key=lambda c: c["time"])
+    if len(comments) > max_comments:
+        step = len(comments) / float(max_comments)
+        comments = [comments[int(i * step)] for i in range(max_comments)]
+    seen = set()
+    lines = [
+        "[Script Info]",
+        "Title: fnos-danmu",
+        "ScriptType: v4.00+",
+        "PlayResX: %d" % res_x,
+        "PlayResY: %d" % res_y,
+        "ScaledBorderAndShadow: yes",
+        "WrapStyle: 2",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        "Style: Scroll,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,2,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
+        "Style: Top,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,20,1" % (font, size, alpha_hex, alpha_hex),
+        "Style: Bottom,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,2,10,10,20,1" % (font, size, alpha_hex, alpha_hex),
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    count = 0
+    for c in comments:
+        text = escape_ass(c.get("text", "")).strip()
+        if not text or len(text) > 120:
+            continue
+        if any(w in text for w in block):
+            continue
+        key = (round(c["time"], 1), text)
+        if key in seen:
+            continue
+        seen.add(key)
+        t0 = float(c["time"])
+        color = ass_color(c.get("color", "ffffff"))
+        mode = c.get("mode", 1)
+        if mode == 0:
+            width = min(len(text), 40) * size * 0.85
+            td = scroll_duration(width, speed, res_x)
+            # 优先挑空闲轨道，避免同轨道弹幕追尾；全忙时选最早空闲的轨道
+            best = next((i for i, ft in enumerate(lane_free) if ft <= t0), None)
+            if best is None:
+                best = min(range(max_lines), key=lambda i: lane_free[i])
+            y = ys[best]
+            lane_free[best] = t0 + td * 0.85
+            effect = "{\\move(%d,%d,%d,%d)\\c%s}" % (res_x, y, -int(width), y, color)
+            style = "Scroll"
+            t1 = t0 + td
+        elif mode == 2:
+            best = next((i for i, ft in enumerate(bottom_lane) if ft <= t0), None)
+            if best is None:
+                best = min(range(bottom_lines), key=lambda i: bottom_lane[i])
+            y = res_y - 30 - best * int(size * 1.35)
+            bottom_lane[best] = t0 + dur * 0.8
+            effect = "{\\an2\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
+            style = "Bottom"
+            t1 = t0 + dur
+        else:
+            best = next((i for i, ft in enumerate(top_lane) if ft <= t0), None)
+            if best is None:
+                best = min(range(top_lines), key=lambda i: top_lane[i])
+            y = 20 + best * int(size * 1.35)
+            top_lane[best] = t0 + dur * 0.8
+            effect = "{\\an8\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
+            style = "Top"
+            t1 = t0 + dur
+        lines.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s%s" % (ass_time(t0), ass_time(t1), style, effect, text))
+        count += 1
+        if count >= max_comments:
+            break
+    return "\n".join(lines) + "\n", count
+
+
+# --------------------------------------------------- 已有 ASS 重排（行数/速度） ----
+
+ASS_TIME_RE = re.compile(r"^(\d+):(\d{2}):(\d{2})\.(\d{1,3})$")
+MOVE_RE = re.compile(r"\\move\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*(?:,\s*([-\d.]+)\s*,\s*([-\d.]+))?\s*\)")
+POS_RE = re.compile(r"\\pos\(\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\)")
+
+
+def ass_time_to_sec(s):
+    m = ASS_TIME_RE.match(str(s).strip())
+    if not m:
+        return 0.0
+    h, mi, sec, frac = m.groups()
+    return int(h) * 3600 + int(mi) * 60 + int(sec) + float("0." + frac)
+
+
+def ass_format_cols(header_line):
+    return [x.strip().lower() for x in header_line.split(":", 1)[1].split(",")]
+
+
+def parse_ass_tags(text):
+    """把 ASS 文本拆成 (标签串, 纯文本)，并分离 move/pos 标签以重排"""
+    m = re.search(r"\{([^{}]*)\}", text)
+    if not m:
+        return "", text, "", ""
+    tags = m.group(1)
+    prefix = text[:m.start()]
+    suffix = text[m.end():]
+    mv = MOVE_RE.search(tags)
+    ps = POS_RE.search(tags)
+    pos_anchor = re.search(r"\\an(\d)", tags)
+    rest = MOVE_RE.sub("", POS_RE.sub("", tags))
+    rest = re.sub(r"\\(?:move|pos)\b[^\\]*", "", rest)
+    return prefix, suffix, rest, (mv, ps, pos_anchor.group(1) if pos_anchor else "")
+
+
+def restyle_ass_file(path, cfg):
+    """按当前「行数 / 速度 / 字号 / 透明度」重排已生成的 ASS 弹幕文件（不重新下载）"""
+    a = cfg.get("ass") or {}
+    size = max(16, int(a.get("font_size", 46)))
+    max_lines = max(1, int(a.get("max_lines", 12)))
+    dur = max(1.0, float(a.get("duration", 8.0)))
+    speed = max(20.0, float(a.get("speed", 220.0)))
+    top_lines = max(1, int(a.get("top_lines", 3)))
+    bottom_lines = max(1, int(a.get("bottom_lines", 3)))
+    alpha_hex = ass_alpha(a)
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
+        raw = f.read()
+    lines = raw.replace("\r\n", "\n").split("\n")
+    res_x, res_y = 1920, 1080
+    s_fmt_idx, e_fmt_idx, t_fmt_idx = None, None, None
+    section = ""
+    ys = lane_positions(max_lines, res_y)
+    lane_free = [0.0] * max_lines
+    top_lane = [0.0] * top_lines
+    bottom_lane = [0.0] * bottom_lines
+    out = []
+    changed = 0
+
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            section = s
+            out.append(line)
+            continue
+        if section == "[Script Info]" and s.lower().startswith("playresx:"):
+            try:
+                res_x = max(320, int(s.split(":", 1)[1].strip()))
+            except ValueError:
+                pass
+            out.append(line)
+            continue
+        if section == "[Script Info]" and s.lower().startswith("playresy:"):
+            try:
+                res_y = max(240, int(s.split(":", 1)[1].strip()))
+            except ValueError:
+                pass
+            ys = lane_positions(max_lines, res_y)
+            out.append(line)
+            continue
+        if section == "[V4+ Styles]":
+            if s.lower().startswith("format:"):
+                out.append(line)
+                continue
+            if s.lower().startswith("style:"):
+                cols = [x.strip() for x in s.split(":", 1)[1].split(",")]
+                hdr = ass_format_cols(next((l for l in lines if l.strip().lower().startswith("format:")), ""))
+                if "fontsize" in hdr:
+                    i = hdr.index("fontsize")
+                    if i < len(cols):
+                        cols[i] = str(size)
+                for key in ("primarycolour", "outlinecolour"):
+                    if key in hdr:
+                        i = hdr.index(key)
+                        if i < len(cols) and re.match(r"^&H[0-9A-Fa-f]{8}$", cols[i]):
+                            cols[i] = "&H" + alpha_hex + cols[i][4:]
+                out.append("Style: " + ",".join(cols))
+                continue
+            out.append(line)
+            continue
+        if section == "[Events]" and s.lower().startswith("format:"):
+            fmt = ass_format_cols(s)
+            s_fmt_idx = fmt.index("start") if "start" in fmt else 1
+            e_fmt_idx = fmt.index("end") if "end" in fmt else 2
+            t_fmt_idx = fmt.index("text") if "text" in fmt else 9
+            out.append(line)
+            continue
+        if section == "[Events]" and s.lower().startswith("dialogue:") and s_fmt_idx is not None:
+            # 前 9 个字段用逗号分隔，第 10 个字段 Text 可含逗号（\move 参数、正文）
+            cols = s.split(":", 1)[1].split(",", 9)
+            if max(s_fmt_idx, e_fmt_idx, t_fmt_idx) >= len(cols):
+                out.append(line)
+                continue
+            t0 = ass_time_to_sec(cols[s_fmt_idx])
+            text = cols[t_fmt_idx]
+            prefix, suffix, rest, (mv, ps, anchor) = parse_ass_tags(text)
+            if mv is None:
+                out.append(line)
+                continue
+            x1, y1, x2, y2 = [float(mv.group(i)) for i in (1, 2, 3, 4)]
+            travel = abs(x2 - x1) if abs(x2 - x1) > 10 else res_x
+            width = max(80.0, min(travel - res_x, 900.0)) if travel > res_x else max(80.0, min(len(prefix + suffix), 40) * size * 0.85)
+            td = scroll_duration(width, speed, res_x)
+            best = next((i for i, ft in enumerate(lane_free) if ft <= t0), None)
+            if best is None:
+                best = min(range(max_lines), key=lambda i: lane_free[i])
+            y = ys[best]
+            lane_free[best] = t0 + td * 0.85
+            color = ""
+            cm = re.search(r"\\(?:1?c)&H[0-9A-Fa-f]+", rest)
+            if cm:
+                color = "\\c&H" + cm.group(0).split("&H", 1)[1]
+                rest = rest.replace(cm.group(0), "")
+            tags = "\\move(%d,%d,%d,%d)" % (res_x, y, -int(width), y) + color + (("\\" + rest.lstrip("\\")) if rest else "")
+            cols[0] = cols[0].strip()
+            cols[e_fmt_idx] = ass_time(t0 + td)
+            cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
+            out.append("Dialogue: " + ",".join(cols))
+            changed += 1
+            continue
+        out.append(line)
+
+    with open(path, "w", encoding="utf-8-sig") as f:
+        f.write("\n".join(out) + "\n")
+    try:
+        os.chmod(path, 0o644)
+    except Exception:
+        pass
+    return changed
+
+
+def restyle_libraries(cfg, libs=None):
+    """重排所选影视库下所有已生成的 *_danmu].ass"""
+    _, dirs = resolve_libs(cfg, libs)
+    files = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, _, names in os.walk(d):
+            for fn in names:
+                if fn.endswith("_danmu].ass"):
+                    files.append(os.path.join(root, fn))
+    log("开始重排弹幕样式: %d 个 ASS 文件（行数=%s, 速度=%s px/s）" % (
+        len(files), (cfg.get("ass") or {}).get("max_lines"), (cfg.get("ass") or {}).get("speed")))
+    total, done = 0, 0
+    for p in sorted(files):
+        try:
+            n = restyle_ass_file(p, cfg)
+            total += n
+            done += 1
+        except Exception as e:
+            log("  重排失败 %s: %s" % (os.path.basename(p), e))
+    log("重排完成: %d 个文件, %d 条弹幕" % (done, total))
+    return {"files": done, "comments": total}
+
+
+# ------------------------------------------------------------- 主流程 ----
+
+def resolve_libs(cfg, libs=None):
+    """把所选影视库名称解析为 (库名列表, 目录列表)
+
+    libs=None  -> 使用配置 selected_libs（未配置则使用 media_dirs）
+    ["all"]    -> 全部影视库
+    []         -> 不扫描任何库
+    ["电影"]   -> 只扫描指定库（也允许直接传目录路径）
+    """
+    mapping = cfg.get("libraries") or {}
+    if libs is None:
+        libs = cfg.get("selected_libs")
+        if libs is None:
+            return list(mapping.keys()), list(cfg.get("media_dirs") or [])
+    if isinstance(libs, str):
+        libs = [libs]
+    libs = [str(x).strip() for x in libs if str(x).strip()]
+    if not libs:
+        return [], []
+    names, dirs = [], []
+    if "all" in [x.lower() for x in libs] or "__all__" in libs:
+        names = list(mapping.keys())
+        dirs = list(mapping.values()) or list(cfg.get("media_dirs") or [])
+    else:
+        for x in libs:
+            if x in mapping:
+                names.append(x)
+                dirs.append(mapping[x])
+            elif x in mapping.values():
+                names.append(x)
+                dirs.append(x)
+            else:
+                for k, v in mapping.items():
+                    if x.lower() == k.lower() or os.path.normpath(x) == os.path.normpath(v):
+                        names.append(k)
+                        dirs.append(v)
+                        break
+    seen, uniq = set(), []
+    for d in dirs:
+        nd = os.path.normpath(d)
+        if nd not in seen:
+            seen.add(nd)
+            uniq.append(d)
+    return names, uniq
+
+
+def scan_videos(dirs):
+    out = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in files:
+                if os.path.splitext(fn)[1].lower() in VIDEO_EXT:
+                    out.append(os.path.join(root, fn))
+    return sorted(out)
+
+
+def load_cache(path):
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_cache(path, cache):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cache, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def find_existing_danmu(path, meta):
+    """复用同目录下已存在的弹幕 ASS（含 Emby 弹幕插件此前生成的，命名可能不同）"""
+    d = os.path.dirname(path)
+    try:
+        names = os.listdir(d)
+    except Exception:
+        return None
+    sn, ep = meta.get("season"), meta.get("episode")
+    for fn in names:
+        if not fn.endswith("_danmu].ass"):
+            continue
+        m = re.search(r"(?i)S(\d{1,2})\s*E(\d{1,4})", fn)
+        if m and int(m.group(1)) == sn and (ep is None or int(m.group(2)) == ep):
+            return os.path.join(d, fn)
+        if ep:
+            m2 = re.search(r"第\s*0*(\d+)\s*[集话]", fn)
+            if m2 and int(m2.group(1)) == ep:
+                return os.path.join(d, fn)
+    return None
+
+
+def process_video(path, cfg, cache, force=False):
+    st = os.stat(path)
+    key = os.path.abspath(path)
+    ass_path = os.path.splitext(path)[0] + "_danmu].ass"
+    meta = parse_media(path, cfg.get("aliases"))
+    old = cache.get(key)
+    if not force:
+        existing = find_existing_danmu(path, meta)
+        if existing and os.path.isfile(existing):
+            ass_path = existing
+    if not force and os.path.isfile(ass_path) and os.path.getsize(ass_path) > 1000:
+        # 复用已存在的弹幕文件（含 Emby 弹幕插件此前生成的），绝不覆盖外挂字幕
+        with open(ass_path, encoding="utf-8-sig", errors="ignore") as f:
+            cnt = sum(1 for line in f if line.startswith("Dialogue: "))
+        cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": "existing",
+                      "count": cnt, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
+        return "exists", cnt
+    if not force and old and old.get("mtime") == st.st_mtime and old.get("size") == st.st_size:
+        if old.get("miss") and time.time() - old.get("ts", 0) < 86400:
+            return "skip", 0
+        if os.path.isfile(ass_path):
+            return "skip", old.get("count", 0)
+    if not meta["title"]:
+        return "no-title", 0
+    log("处理: %s -> 片名=%s 季=%s 集=%s 电影=%s" % (
+        os.path.basename(path), meta["title"], meta["season"], meta["episode"], meta["is_movie"]))
+    comments, src = [], ""
+    for name in cfg.get("sources", ["iqiyi", "bilibili", "dandanplay"]):
+        fn = FETCHERS.get(name)
+        if not fn:
+            continue
+        try:
+            comments, src = fn(meta, cfg)
+        except Exception as e:
+            log("  %s 异常: %s" % (name, e))
+            continue
+        if len(comments) >= cfg.get("min_comments", 10):
+            break
+    if not comments:
+        log("  未找到弹幕: %s" % meta["title"])
+        cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "miss": True,
+                      "ts": time.time(), "title": meta["title"]}
+        return "miss", 0
+    content, count = build_ass(comments, cfg)
+    with open(ass_path, "w", encoding="utf-8-sig") as f:
+        f.write(content)
+    try:
+        os.chmod(ass_path, 0o644)
+    except Exception:
+        pass
+    cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": src,
+                  "count": count, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
+    log("  已写入 %s (%d 条, 来源 %s)" % (os.path.basename(ass_path), count, src))
+    return "ok", count
+
+
+def sync_meta(cache):
+    for k in list(cache.keys()):
+        if k.startswith("@"):
+            del cache[k]
+    for k, v in META.items():
+        cache["@" + k] = v
+
+
+def run_scan(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
+    if not SCAN_LOCK.acquire(blocking=False):
+        log("已有扫描任务进行中，跳过本次任务")
+        return {}
+    WEB_STATE["running"] = True
+    try:
+        return _run_scan_locked(cfg, cache, limit=limit, force=force, recent_days=recent_days, libs=libs)
+    finally:
+        WEB_STATE["running"] = False
+        SCAN_LOCK.release()
+
+
+def lib_name_for(path, cfg):
+    np = os.path.normpath(path)
+    for name, d in (cfg.get("libraries") or {}).items():
+        if np.startswith(os.path.normpath(d) + os.sep):
+            return name
+    return ""
+
+
+def process_tracked(path, cfg, cache, force):
+    """包装 process_video，同步维护 Web 队列 / 已完成列表"""
+    with TASK_LOCK:
+        for t in TASK_QUEUE:
+            if t["file"] == path:
+                t["status"] = "running"
+                break
+    try:
+        status, count = process_video(path, cfg, cache, force)
+        src = (cache.get(os.path.abspath(path)) or {}).get("source", "")
+    except Exception as e:
+        log("  任务异常 %s: %s" % (os.path.basename(path), e))
+        status, count, src = "miss", 0, str(e)[:80]
+    with TASK_LOCK:
+        TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["file"] != path]
+        TASK_DONE.append({
+            "name": os.path.basename(path), "lib": lib_name_for(path, cfg),
+            "status": status, "count": count, "source": src,
+            "ts": time.strftime("%H:%M:%S"),
+        })
+    return status, count
+
+
+def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
+    names, dirs = resolve_libs(cfg, libs)
+    log("目标影视库: %s" % (", ".join(names) if names else "无"))
+    videos = scan_videos(dirs)
+    if recent_days:
+        cutoff = time.time() - recent_days * 86400
+        videos = [p for p in videos if os.stat(p).st_mtime >= cutoff]
+    log("扫描到 %d 个视频文件%s" % (len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
+    if limit:
+        videos = videos[:limit]
+    with TASK_LOCK:
+        TASK_QUEUE[:] = [{"file": p, "name": os.path.basename(p),
+                          "lib": lib_name_for(p, cfg), "status": "queued"} for p in videos]
+    stats = {"ok": 0, "exists": 0, "skip": 0, "miss": 0, "no-title": 0, "comments": 0}
+    lock = threading.Lock()
+    workers = max(1, int(cfg.get("workers", 3)))
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(process_tracked, p, cfg, cache, force): p for p in videos}
+            for i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
+                if SCAN_STOP.is_set():
+                    log("收到中止信号，取消剩余扫描任务")
+                    for f in futs:
+                        f.cancel()
+                    break
+                try:
+                    status, count = fut.result()
+                except Exception as e:
+                    log("  任务异常 %s: %s" % (os.path.basename(futs[fut]), e))
+                    status, count = "miss", 0
+                with lock:
+                    stats[status] = stats.get(status, 0) + 1
+                    stats["comments"] += count
+                    if i % 20 == 0 or i == len(videos):
+                        log("进度 %d/%d | ok=%d skip=%d miss=%d 弹幕=%d" % (
+                            i, len(videos), stats["ok"], stats["skip"], stats["miss"], stats["comments"]))
+                        sync_meta(cache)
+                        save_cache(cfg["cache_file"], cache)
+    finally:
+        with TASK_LOCK:
+            TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["status"] == "running"]
+    sync_meta(cache)
+    save_cache(cfg["cache_file"], cache)
+    log("完成: %s" % stats)
+    return stats
+
+
+# ------------------------------------------------------------ Web UI ----
+
+def make_handler(cfg, cache, state):
+    stat_cache = {"ts": 0.0, "data": []}
+
+    def library_stats():
+        now = time.time()
+        if now - stat_cache["ts"] < 5:
+            return stat_cache["data"]
+        out = []
+        for name, d in (cfg.get("libraries") or {}).items():
+            videos, ass = 0, 0
+            if os.path.isdir(d):
+                for root, _, names in os.walk(d):
+                    for fn in names:
+                        ext = os.path.splitext(fn)[1].lower()
+                        if ext in VIDEO_EXT:
+                            videos += 1
+                        elif fn.endswith("_danmu].ass"):
+                            ass += 1
+            out.append({"name": name, "dir": d, "videos": videos, "ass": ass})
+        stat_cache["data"] = out
+        stat_cache["ts"] = now
+        return out
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, body, ctype="text/html; charset=utf-8", code=200):
+            data = body.encode("utf-8") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path.startswith("/api/status"):
+                items = [v for k, v in cache.items() if not k.startswith("@") and isinstance(v, dict)]
+                libs = library_stats()
+                with TASK_LOCK:
+                    queue_snap = [dict(t) for t in TASK_QUEUE[:60]]
+                    queue_total = len(TASK_QUEUE)
+                    done_snap = list(TASK_DONE)[-60:][::-1]
+                    done_total = len(TASK_DONE)
+                self._send(json.dumps({
+                    "queue": queue_snap, "queue_total": queue_total,
+                    "completed": done_snap, "completed_total": done_total,
+                    "running": state["running"], "restyle_running": state["restyle_running"],
+                    "service_enabled": cfg.get("service_enabled", True),
+                    "cached": len(items), "ass_files": sum(x["ass"] for x in libs),
+                    "comments": sum(v.get("count", 0) for v in items),
+                    "logs": list(LOG_LINES)[-100:], "sources": cfg.get("sources"),
+                    "libraries": libs,
+                    "selected_libs": cfg.get("selected_libs") or list((cfg.get("libraries") or {}).keys()),
+                    "ass": cfg.get("ass") or {},
+                    "dandanplay": {"enabled": cfg.get("dandanplay", {}).get("enabled", False),
+                                   "app_id": cfg.get("dandanplay", {}).get("app_id", "")},
+                    "fnos": {"base": (cfg.get("fnos") or {}).get("base", ""),
+                             "username": (cfg.get("fnos") or {}).get("username", ""),
+                             "has_password": bool((cfg.get("fnos") or {}).get("password")),
+                             "connected": bool((cfg.get("fnos") or {}).get("connected"))},
+                }, ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            html_page = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>飞牛弹幕下载器</title><style>
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;max-width:1120px;margin:24px auto;padding:0 20px;background:#f6f7f9;color:#1f2937}
+h1{font-size:21px;margin:0 0 4px} h2{font-size:15px;margin:0 0 10px}
+.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:16px 18px;margin:14px 0;box-shadow:0 1px 2px rgba(0,0,0,.03)}
+button{padding:8px 14px;border:0;border-radius:7px;background:#2563eb;color:#fff;cursor:pointer;font-size:13px;margin:4px 6px 4px 0}
+button:hover{background:#1d4ed8} button.secondary{background:#e5e7eb;color:#374151} button.secondary:hover{background:#d1d5db}
+button.warn{background:#d97706} button.warn:hover{background:#b45309}
+button:disabled{opacity:.5;cursor:not-allowed}
+input{padding:7px 9px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;margin-right:6px}
+input[type=number]{width:84px}
+pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:auto;max-height:360px;font-size:12px;line-height:1.5}
+.muted{color:#6b7280;font-size:12px;margin:4px 0 10px}
+.link{color:#2563eb;text-decoration:none} .link:hover{text-decoration:underline}
+#stat{display:flex;flex-wrap:wrap;gap:26px;font-size:13px}
+#stat b{color:#2563eb;font-size:16px}
+.libs{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:8px;margin-bottom:10px}
+.lib{display:flex;align-items:center;gap:8px;border:1px solid #e5e7eb;border-radius:8px;padding:9px 11px;cursor:pointer;background:#fcfcfd}
+.lib:hover{border-color:#93c5fd} .lib input{width:15px;height:15px;margin:0}
+.lib .meta{margin-left:auto;color:#6b7280;font-size:11px}
+.fields{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin-bottom:10px}
+.fields label{font-size:13px;display:flex;align-items:center;gap:6px}
+#msg{font-size:13px;color:#059669;margin-left:8px}
+.feedback{font-size:13px;margin-left:8px} .feedback.ok{color:#059669} .feedback.err{color:#dc2626}
+.tag{font-size:11px;background:#eff6ff;color:#1d4ed8;padding:2px 7px;border-radius:99px;margin-left:6px}
+.onerow{display:flex;align-items:center;gap:8px;flex-wrap:nowrap}
+.onerow input{margin-right:0;flex-shrink:0}
+.onerow button{flex-shrink:0;margin:0}
+.onerow .feedback{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:4px}
+#appid{width:180px} #appsecret{width:220px}
+#fnosBase{width:220px} #fnosUser{width:100px} #fnosPass{width:140px}
+.servicebar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.servicebar .muted{margin:0}
+.badge{padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600}
+.badge.on{background:#dcfce7;color:#15803d} .badge.off{background:#fee2e2;color:#b91c1c}
+#svcBtn{margin-left:auto}
+.lists{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.listbox{height:220px;overflow:auto;border:1px solid #e5e7eb;border-radius:8px;padding:8px;background:#fcfcfd;font-size:12px}
+.taskrow{padding:5px 7px;margin-bottom:5px;background:#fff;border:1px solid #f3f4f6;border-radius:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.taskrow .st{font-size:11px;padding:1px 6px;border-radius:99px;margin-right:6px}
+.st.run{background:#dbeafe;color:#1d4ed8}.st.wait{background:#f3f4f6;color:#6b7280}
+.st.ok{background:#dcfce7;color:#15803d}.st.exists,.st.skip{background:#fef3c7;color:#92400e}
+.st.miss,.st.no-title{background:#fee2e2;color:#b91c1c}
+.empty{color:#9ca3af;text-align:center;padding:24px 0}
+</style></head><body>
+<h1>飞牛影视弹幕下载器 <span class="tag">按库下载 · 自定义样式</span></h1>
+<div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
+<span class="muted">暂停后停止定时与手动弹幕下载，Web 管理页仍可访问</span>
+<button id="svcBtn" class="secondary" onclick="toggleService()">暂停服务</button></div>
+<div class="card" id="stat"></div>
+
+<div class="card"><h2>① 连接飞牛影视（分享部署时填写自己的服务器）</h2>
+<p class="muted">填写飞牛影视后台地址（如 http://192.168.1.100:5666）、账号和密码，登录成功后自动读取该账号下的影视库并更新下方列表；凭证仅保存在本机配置中。</p>
+<div class="onerow"><input id="fnosBase" placeholder="http://192.168.1.100:5666">
+<input id="fnosUser" placeholder="飞牛账号"><input id="fnosPass" type="password" placeholder="飞牛密码">
+<button onclick="doFnos()">登录并读取媒体库</button><span id="fnosMsg" class="feedback"></span></div></div>
+
+<div class="card"><h2>② 选择影视库并下载弹幕</h2>
+<p class="muted">勾选要处理的影视库，未勾选的库不会被扫描；下载时会复用已存在的弹幕文件，不覆盖外挂字幕。</p>
+<div class="libs" id="libs"></div>
+<div>
+<button class="dl-btn" onclick="start(false)">下载所选库（增量·近7天）</button>
+<button class="dl-btn" onclick="start(true)">下载所选库（全量）</button>
+<button class="secondary" onclick="saveLibs()">保存设置</button>
+<button class="secondary" onclick="selectAll(true)">全选</button>
+<button class="secondary" onclick="selectAll(false)">清空</button>
+<label style="font-size:13px;margin-left:6px"><input type="checkbox" id="force" style="width:14px"> 强制重新下载</label>
+</div><span id="msg"></span><span id="libMsg" class="feedback"></span></div>
+
+<div class="card"><h2>③ 弹幕样式设置（行数 / 速度）</h2>
+<p class="muted">保存后对「新下载的弹幕」生效；点击「应用到已有弹幕」可按新设置重排所选库中已生成的 ASS 文件，无需重新下载。速度越大滚得越快，行数越多同屏弹幕越密集。</p>
+<div class="fields">
+<label>滚动行数 <input type="number" id="max_lines" min="1" max="30"></label>
+<label>滚动速度(px/s) <input type="number" id="speed" min="40" max="800" step="10"></label>
+<label>字号 <input type="number" id="font_size" min="18" max="80"></label>
+<label>不透明度 <input type="number" id="opacity" min="0.2" max="1" step="0.05"></label>
+<label>固定弹幕时长(秒) <input type="number" id="duration" min="2" max="20" step="0.5"></label>
+</div>
+<button onclick="saveStyle(false)">保存设置</button>
+<button class="warn dl-btn" onclick="saveStyle(true)">保存并应用到已有弹幕</button>
+</div>
+
+<div class="card"><h2>④ 手动下载单个片名</h2>
+<p class="muted">按片名与集数直接下载 ASS 弹幕文件到配置目录</p>
+<input id="title" placeholder="片名，如 武林外传"><input id="ep" placeholder="集数（电影留空）" style="width:130px">
+<button class="dl-btn" onclick="one()">下载弹幕</button></div>
+
+<div class="card"><h2>⑤ 弹弹play 开放平台凭证（可选，填后匹配最准）</h2>
+<p class="muted">需在 <a class="link" href="https://dev.dandanplay.com" target="_blank" rel="noopener">dev.dandanplay.com</a> 注册开发者 → 创建应用审核通过后获得 <b>AppId（数字）和 AppSecret（长密钥）</b>，<b>不是弹弹play 网站账号密码，也不是飞牛账号密码</b>。不填也能用爱奇艺 / B站源下载弹幕。</p>
+<div class="onerow"><input id="appid" placeholder="AppId（数字编号）"><input id="appsecret" placeholder="AppSecret（长密钥）">
+<button onclick="saveCfg()">验证并保存</button><span id="cfgMsg" class="feedback"></span></div></div>
+
+<div class="card"><h2>任务队列与已完成</h2>
+<div class="lists">
+<div><b>待处理队列 <span id="qCount" class="tag">0</span></b><div id="queueList" class="listbox"></div></div>
+<div><b>已完成 <span id="dCount" class="tag">0</span></b><div id="doneList" class="listbox"></div></div>
+</div></div>
+
+<div class="card"><h2>运行日志</h2><pre id="logs"></pre></div>
+<script>
+let firstLoad=true, libData=[], serviceEnabled=true, lastSel='';
+function chosen(){return Array.from(document.querySelectorAll('.lib input:checked')).map(x=>x.value);}
+function setServiceUI(on){
+  if(serviceEnabled===on && document.getElementById('svcBadge').textContent===(on?'运行中':'已暂停'))return;
+  serviceEnabled=on;
+  const badge=document.getElementById('svcBadge'), btn=document.getElementById('svcBtn');
+  badge.textContent=on?'运行中':'已暂停';
+  badge.className='badge '+(on?'on':'off');
+  btn.textContent=on?'暂停服务':'开启服务';
+  btn.className=on?'secondary':'';
+  document.querySelectorAll('.dl-btn').forEach(b=>b.disabled=!on);
+}
+function toggleService(){
+  fetch('/api/service',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({enabled:!serviceEnabled})})
+  .then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});
+}
+function renderLibs(list, sel){
+  const wrap=document.getElementById('libs');
+  const cur=Array.from(wrap.querySelectorAll('.lib')).map(e=>e.dataset.name);
+  if(cur.length===list.length && cur.every((n,i)=>n===list[i].name)){
+    list.forEach((x,i)=>{wrap.children[i].querySelector('.meta').textContent=x.videos+' 视频 / '+x.ass+' 弹幕';});
+    return;
+  }
+  libData=list;
+  wrap.innerHTML=list.map(x=>'<label class="lib" data-name="'+x.name.replace(/"/g,'&quot;')+'"><input type="checkbox" value="'+x.name.replace(/"/g,'&quot;')+'"'+
+    (sel.includes(x.name)?' checked':'')+'><span>'+x.name+'</span><span class="meta">'+x.videos+' 视频 / '+x.ass+' 弹幕</span></label>').join('');
+}
+function selectAll(on){document.querySelectorAll('.lib input').forEach(x=>x.checked=on);}
+function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
+  setServiceUI(d.service_enabled!==false);
+  stat.innerHTML='<span>已生成 ASS：<b>'+d.ass_files+'</b></span><span>弹幕总数：<b>'+d.comments+'</b></span>'+
+    '<span>下载状态：<b>'+(d.running?'运行中':'空闲')+'</b></span>'+
+    '<span>重排状态：<b>'+(d.restyle_running?'进行中':'空闲')+'</b></span>'+
+    '<span>弹幕源：'+d.sources.join(' / ')+'</span>';
+  logs.textContent=d.logs.slice().reverse().join('\n');
+  renderTasks(d);
+  if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
+    ['max_lines','speed','font_size','opacity','duration'].forEach(k=>{if(d.ass&&d.ass[k]!==undefined)document.getElementById(k).value=d.ass[k];});
+    appid.value=d.dandanplay.app_id||'';
+    if(d.fnos){fnosBase.value=d.fnos.base||'';fnosUser.value=d.fnos.username||'';
+      fnosPass.placeholder=d.fnos.has_password?'已保存，留空沿用':'飞牛密码';}
+    lastSel=(d.selected_libs||[]).join('|');
+    firstLoad=false;}else{
+      let selKey=(d.selected_libs||[]).join('|');
+      if(selKey!==lastSel){renderLibs(d.libraries||[],d.selected_libs||[]);lastSel=selKey;}
+      else{renderLibs(d.libraries||[],chosen());}
+    }
+});}
+function start(full){if(!serviceEnabled){msg.textContent='服务已暂停，请先开启服务';return;}
+  let libs=chosen();if(!libs.length){msg.textContent='请先勾选至少一个影视库';return;}
+  fetch('/api/scan',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({full:!!full,libs:libs,force:document.getElementById('force').checked})})
+  .then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});}
+function feedback(el,text,ok){el.textContent=text;el.title=text;el.className='feedback '+(ok?'ok':'err');}
+function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+const ST={running:'运行中',queued:'排队中',ok:'新弹幕',exists:'已有',skip:'跳过',miss:'未找到','no-title':'无片名'};
+function renderTasks(d){
+  qCount.textContent=d.queue_total||0;dCount.textContent=d.completed_total||0;
+  let q=d.queue||[];
+  queueList.innerHTML=q.length?q.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+(t.status==='running'?'run':'wait')+'">'+(t.status==='running'?'运行中':'排队中')+'</span>'+esc((t.lib?t.lib+' / ':'')+t.name)+'</div>').join(''):'<div class="empty">暂无待处理任务</div>';
+  let c=d.completed||[];
+  doneList.innerHTML=c.length?c.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+esc(t.status)+'">'+esc(ST[t.status]||t.status)+'</span>'+esc((t.lib?t.lib+' / ':'')+t.name)+(t.count?' <span style="color:#6b7280">('+t.count+'条)</span>':'')+'</div>').join(''):'<div class="empty">暂无已完成记录</div>';
+}
+function saveLibs(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({selected_libs:chosen()})})
+  .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();});}
+function styleBody(){return {max_lines:+document.getElementById('max_lines').value,
+  speed:+document.getElementById('speed').value,font_size:+document.getElementById('font_size').value,
+  opacity:+document.getElementById('opacity').value,duration:+document.getElementById('duration').value};}
+function saveStyle(restyle){if(restyle&&!serviceEnabled){msg.textContent='服务已暂停，请先开启服务';return;}
+  let libs=chosen();
+  if(restyle&&!libs.length){msg.textContent='请先勾选要应用的影视库';return;}
+  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({selected_libs:libs,ass:styleBody(),restyle:!!restyle})})
+  .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();});}
+function one(){if(!serviceEnabled){msg.textContent='服务已暂停，请先开启服务';return;}
+  let t=title.value.trim();if(!t)return;fetch('/api/fetch',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({title:t,ep:ep.value.trim()})}).then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});}
+function saveCfg(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({app_id:appid.value.trim(),app_secret:appsecret.value.trim()})})
+  .then(r=>r.json()).then(d=>{feedback(cfgMsg,d.msg,d.ok);appid.value=appid.value.trim();refresh();});}
+function doFnos(){feedback(fnosMsg,'正在连接飞牛影视…',true);
+  fetch('/api/fnos',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({base:fnosBase.value.trim(),username:fnosUser.value.trim(),password:fnosPass.value})})
+  .then(r=>r.json()).then(d=>{feedback(fnosMsg,d.msg,d.ok);if(d.ok){fnosPass.value='';fnosPass.placeholder='已保存，留空则沿用';refresh();}});}
+refresh();setInterval(refresh,4000);
+</script></body></html>"""
+            self._send(html_page)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length).decode("utf-8", "replace") if length else "{}"
+            if self.path == "/api/service":
+                try:
+                    d = json.loads(body)
+                    enabled = bool(d.get("enabled"))
+                except Exception:
+                    self._send("参数错误", "text/plain; charset=utf-8", 400)
+                    return
+                cfg["service_enabled"] = enabled
+                save_config(CONFIG_PATH, cfg)
+                if not enabled:
+                    SCAN_STOP.set()
+                    log("服务已暂停（后台扫描将中止）")
+                    self._send("服务已暂停", "text/plain; charset=utf-8")
+                else:
+                    SCAN_STOP.clear()
+                    log("服务已开启")
+                    def bg():
+                        with SCAN_LOCK:
+                            pass
+                        SCAN_STOP.clear()
+                        run_scan(cfg, cache, recent_days=cfg.get("recent_days", 7))
+                    threading.Thread(target=bg, daemon=True).start()
+                    self._send("服务已开启，开始增量扫描", "text/plain; charset=utf-8")
+                return
+            if self.path == "/api/fnos":
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    d = {}
+                base = str(d.get("base", "")).strip()
+                user = str(d.get("username", "")).strip()
+                pwd = d.get("password", "")
+                old = cfg.get("fnos") or {}
+                if not pwd and old.get("password"):
+                    pwd = old["password"]
+                if not base or not user or not pwd:
+                    self._send(json.dumps({"ok": False, "msg": "请填写完整的飞牛地址、账号和密码"},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                ok, msg, mapping, token = fnos_connect(base, user, pwd)
+                fn = cfg.setdefault("fnos", {})
+                fn.update({"base": base, "username": user, "password": pwd, "connected": ok})
+                if ok:
+                    fn["token"] = token
+                    fn["last_login"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    cfg["libraries"] = mapping
+                    cfg["selected_libs"] = list(mapping.keys())
+                    log("飞牛影视连接成功：%s（%d 个影视库）" % (base, len(mapping)))
+                else:
+                    log("飞牛影视登录失败：%s" % msg)
+                save_config(CONFIG_PATH, cfg)
+                self._send(json.dumps({"ok": ok, "msg": msg, "libraries": mapping},
+                                      ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            if not cfg.get("service_enabled", True) and self.path in ("/api/scan", "/api/fetch"):
+                self._send("服务已暂停，请先在顶部开启服务", "text/plain; charset=utf-8")
+                return
+            if self.path == "/api/scan":
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    d = {}
+                full, force = bool(d.get("full")), bool(d.get("force"))
+                libs = d.get("libs")
+                names, dirs = resolve_libs(cfg, libs)
+                if not dirs:
+                    self._send("未选择影视库", "text/plain; charset=utf-8")
+                    return
+                days = None if full else cfg.get("recent_days", 7)
+                def bg():
+                    SCAN_STOP.set()          # 中断正在进行的旧扫描（含定时增量扫描）
+                    with SCAN_LOCK:          # 等旧扫描退出后按新选择开始
+                        pass
+                    SCAN_STOP.clear()
+                    run_scan(cfg, cache, recent_days=days, libs=libs, force=force)
+                threading.Thread(target=bg, daemon=True).start()
+                prefix = "已切换任务，正在启动" if state["running"] else "已启动下载"
+                self._send("%s（%s）" % (prefix, "、".join(names)), "text/plain; charset=utf-8")
+                return
+            if self.path == "/api/restyle":
+                if state["restyle_running"]:
+                    self._send("重排已在进行中", "text/plain; charset=utf-8")
+                    return
+                try:
+                    libs = json.loads(body).get("libs")
+                except Exception:
+                    libs = None
+                names, dirs = resolve_libs(cfg, libs)
+                if not dirs:
+                    self._send("未选择影视库", "text/plain; charset=utf-8")
+                    return
+                def bg():
+                    state["restyle_running"] = True
+                    try:
+                        restyle_libraries(cfg, libs)
+                    finally:
+                        state["restyle_running"] = False
+                threading.Thread(target=bg, daemon=True).start()
+                self._send("已开始重排（%s）" % "、".join(names), "text/plain; charset=utf-8")
+                return
+            if self.path == "/api/fetch":
+                try:
+                    d = json.loads(body)
+                    meta = {"title": d.get("title", ""), "episode": int(d["ep"]) if str(d.get("ep", "")).isdigit() else None,
+                            "season": 1, "year": None, "is_movie": not str(d.get("ep", "")).isdigit()}
+                    comments, src = [], ""
+                    for name in cfg.get("sources", []):
+                        fn = FETCHERS.get(name)
+                        if not fn:
+                            continue
+                        comments, src = fn(meta, cfg)
+                        if len(comments) >= cfg.get("min_comments", 10):
+                            break
+                    if not comments:
+                        self._send("未找到弹幕", "text/plain; charset=utf-8")
+                        return
+                    content, cnt = build_ass(comments, cfg)
+                    out = os.path.join(os.path.dirname(cfg["cache_file"]), "download_" + re.sub(r"[^\w\u4e00-\u9fff]+", "_", meta["title"]) + ".ass")
+                    with open(out, "w", encoding="utf-8-sig") as f:
+                        f.write(content)
+                    log("手动下载 %s -> %s (%d 条)" % (meta["title"], out, cnt))
+                    self._send("生成 %d 条弹幕：%s" % (cnt, out), "text/plain; charset=utf-8")
+                except Exception as e:
+                    self._send("错误: %s" % e, "text/plain; charset=utf-8")
+                return
+            if self.path == "/api/config":
+                try:
+                    d = json.loads(body)
+                    msg = []
+                    ok = True
+                    if "selected_libs" in d and isinstance(d["selected_libs"], list):
+                        cfg["selected_libs"] = d["selected_libs"]
+                        msg.append("已保存所选影视库（%s），定时扫描立即按此生效" % (", ".join(d["selected_libs"]) or "无"))
+                    if "ass" in d and isinstance(d["ass"], dict):
+                        a = cfg.setdefault("ass", {})
+                        for k in ("max_lines", "speed", "font_size", "opacity", "duration"):
+                            if k in d["ass"]:
+                                try:
+                                    v = float(d["ass"][k])
+                                except (ValueError, TypeError):
+                                    continue
+                                if k == "max_lines":
+                                    a[k] = max(1, min(30, int(v)))
+                                elif k == "speed":
+                                    a[k] = max(40, min(800, v))
+                                elif k == "font_size":
+                                    a[k] = max(18, min(80, int(v)))
+                                elif k == "opacity":
+                                    a[k] = max(0.2, min(1.0, v))
+                                elif k == "duration":
+                                    a[k] = max(2, min(20, v))
+                        msg.append("行数=%s 速度=%s" % (a.get("max_lines"), a.get("speed")))
+                    if "app_id" in d or "app_secret" in d:
+                        dd = cfg.setdefault("dandanplay", {})
+                        dd["app_id"] = d.get("app_id", dd.get("app_id", "")).strip()
+                        dd["app_secret"] = d.get("app_secret", dd.get("app_secret", "")).strip()
+                        ok, verify_msg = dandan_verify(dd)
+                        dd["enabled"] = ok
+                        META.clear()
+                        for k in list(cache.keys()):
+                            if k.startswith("@") or (isinstance(cache[k], dict) and cache[k].get("miss")):
+                                del cache[k]
+                        save_cache(cfg["cache_file"], cache)
+                        msg.append(verify_msg)
+                        log("弹弹play凭证校验：%s" % verify_msg)
+                    save_config(CONFIG_PATH, cfg)
+                    if d.get("restyle") and cfg.get("service_enabled", True) and not state["restyle_running"]:
+                        libs = d.get("selected_libs", cfg.get("selected_libs"))
+                        def bg():
+                            state["restyle_running"] = True
+                            try:
+                                restyle_libraries(cfg, libs)
+                            finally:
+                                state["restyle_running"] = False
+                        threading.Thread(target=bg, daemon=True).start()
+                        msg.append("已在后台重排已有弹幕")
+                    self._send(json.dumps({"ok": ok, "msg": "；".join(msg) or "已保存"},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                except Exception as e:
+                    self._send(json.dumps({"ok": False, "msg": "错误: %s" % e},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            self._send("Not found", "text/plain; charset=utf-8", 404)
+    return Handler
+
+
+# ---------------------------------------------------------------- CLI ----
+
+_DEFAULT = "/config/config.json" if os.path.isdir("/config") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+CONFIG_PATH = _DEFAULT if os.path.isfile(_DEFAULT) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+
+
+def main():
+    global CONFIG_PATH, META
+    ap = argparse.ArgumentParser(description="飞牛影视独立弹幕下载器")
+    ap.add_argument("--config", default=CONFIG_PATH)
+    ap.add_argument("--scan", action="store_true", help="扫描媒体目录批量下载")
+    ap.add_argument("--limit", type=int, default=None, help="只处理前 N 个视频")
+    ap.add_argument("--force", action="store_true", help="忽略缓存重新下载")
+    ap.add_argument("--file", help="处理单个视频文件")
+    ap.add_argument("--title", help="按片名手动下载（配合 --ep / --out）")
+    ap.add_argument("--ep", type=int, default=None)
+    ap.add_argument("--movie", action="store_true")
+    ap.add_argument("--out", help="手动下载输出 ASS 路径")
+    ap.add_argument("--daemon", action="store_true", help="常驻定时增量扫描")
+    ap.add_argument("--interval", type=int, default=3600, help="定时扫描间隔（秒）")
+    ap.add_argument("--web", help="Web 管理地址，如 0.0.0.0:8099")
+    ap.add_argument("--media-dir", action="append", help="覆盖配置中的媒体目录")
+    ap.add_argument("--lib", action="append", help="只处理指定影视库（可重复，如 --lib 电影 --lib 动漫；all 表示全部）")
+    ap.add_argument("--restyle", action="store_true", help="按当前行数/速度重排所选库中已有 ASS 弹幕")
+    ap.add_argument("--recent-days", type=int, default=None, help="只扫描最近 N 天新增的视频")
+    ap.add_argument("--status", action="store_true")
+    args = ap.parse_args()
+
+    CONFIG_PATH = os.path.abspath(args.config)
+    cfg = load_config(CONFIG_PATH)
+    if args.media_dir:
+        cfg["media_dirs"] = args.media_dir
+        cfg["libraries"] = {"自定义": args.media_dir[0]}
+    os.makedirs(os.path.dirname(os.path.abspath(cfg["cache_file"])), exist_ok=True)
+    cache = load_cache(cfg["cache_file"])
+    META = {k[1:]: v for k, v in cache.items() if k.startswith("@")}
+
+    if args.status:
+        items = [v for k, v in cache.items() if not k.startswith("@") and isinstance(v, dict)]
+        files = [v for v in items if v.get("ass") and os.path.isfile(v["ass"])]
+        print("已生成 ASS: %d, 缓存条目: %d, 弹幕总数: %d" % (
+            len(files), len(items), sum(v.get("count", 0) for v in items)))
+        return
+    if args.title:
+        meta = {"title": args.title, "episode": args.ep, "season": 1, "year": None, "is_movie": args.movie or args.ep is None}
+        comments, src = [], ""
+        for name in cfg.get("sources", []):
+            comments, src = FETCHERS[name](meta, cfg)
+            if len(comments) >= cfg.get("min_comments", 10):
+                break
+        if not comments:
+            print("未找到弹幕")
+            return 1
+        content, cnt = build_ass(comments, cfg)
+        out = args.out or os.path.join(os.path.dirname(cfg["cache_file"]), "download_" + args.title + ".ass")
+        with open(out, "w", encoding="utf-8-sig") as f:
+            f.write(content)
+        print("生成 %d 条弹幕 -> %s (来源 %s)" % (cnt, out, src))
+        return
+    if args.file:
+        status, cnt = process_video(args.file, cfg, cache, force=args.force)
+        save_cache(cfg["cache_file"], cache)
+        print("结果:", status, cnt)
+        return
+
+    state = WEB_STATE
+    if args.web:
+        host, port = args.web.split(":")
+        srv = http.server.ThreadingHTTPServer((host, int(port)), make_handler(cfg, cache, state))
+        log("Web 管理界面已启动: http://%s:%s" % (host, port))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    if args.restyle:
+        restyle_libraries(cfg, args.lib)
+        if not (args.scan or args.daemon):
+            return
+
+    if args.scan or args.daemon:
+        days = args.recent_days if args.recent_days is not None else (cfg.get("recent_days", 7) if args.daemon else None)
+        while True:
+            if cfg.get("service_enabled", True):
+                run_scan(cfg, cache, limit=args.limit if not args.daemon else None,
+                         force=args.force, recent_days=days, libs=args.lib)
+            else:
+                log("服务已暂停，跳过本轮定时扫描")
+            if not args.daemon:
+                break
+            waited = 0
+            while waited < args.interval:
+                step = min(5, args.interval - waited)
+                time.sleep(step)
+                if cfg.get("service_enabled", True):
+                    waited += step
+            log("sleep %d 秒后继续增量扫描" % args.interval)
+    elif args.web:
+        log("仅 Web 模式运行，等待请求...")
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+    else:
+        ap.print_help()
+
+
+if __name__ == "__main__":
+    sys.exit(main() or 0)

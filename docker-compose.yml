@@ -1,0 +1,13 @@
+services:
+  fnos-danmu:
+    build: .
+    container_name: fnos-danmu
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./config:/config
+      # 改成你自己的媒体根目录（宿主机路径:容器内路径，需与飞牛媒体目录一致）
+      - /vol2/1000/media:/vol2/1000/media

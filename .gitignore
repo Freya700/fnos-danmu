@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+config/config.json
+config/cache.json
+config/danmu.log
+config/danmu.log.*
+*.tmp
+*.ass
+/verify.py

@@ -1,0 +1,115 @@
+# fnos-danmu · 飞牛影视弹幕下载器
+
+给飞牛影视（fnOS）媒体库自动下载弹幕的独立 Docker 服务。扫描媒体目录 → 解析片名与季集 → 从爱奇艺 / B站 / 弹弹play(可选) 匹配弹幕 → 生成与视频同名的 ASS 滚动弹幕字幕（`影片名_danmu].ass`），供飞牛影视、Emby、PotPlayer 等播放器直接加载，并提供一个中文 Web 管理界面。
+
+- 零第三方 Python 依赖（仅用容器内 `curl` 发请求），镜像小、启动快
+- Web 管理：连接飞牛影视、按影视库勾选下载、弹幕样式（行数 / 速度 / 字号 / 透明度）、任务队列与已完成列表、运行日志
+- 支持增量（最近 N 天）与全量扫描、强制重新下载、服务暂停/恢复开关
+- 自动复用已有弹幕文件，不覆盖外挂字幕；已有 `*_danmu].ass` 可不重新下载、原地按新样式重排
+
+## 快速部署
+
+### 方式一：docker compose（推荐）
+
+```bash
+git clone https://github.com/Freya700/fnos-danmu.git
+cd fnos-danmu
+
+# 首次准备配置（配置文件会保存飞牛/弹弹play 凭证，不要提交到 git）
+mkdir -p config && cp config.json config/config.json
+
+# 按实际路径修改 docker-compose.yml 里的媒体目录挂载，然后启动
+docker compose up -d --build
+```
+
+### 方式二：docker run
+
+```bash
+docker build -t fnos-danmu:latest .
+mkdir -p ./config && cp config.json ./config/config.json
+
+docker run -d --name fnos-danmu --restart unless-stopped \
+  -p 8099:8099 \
+  -v "$(pwd)/config:/config" \
+  -v /vol2/1000/media:/vol2/1000/media \
+  -e TZ=Asia/Shanghai \
+  fnos-danmu:latest
+```
+
+启动后打开 `http://<NAS_IP>:8099`。
+
+## 使用说明（Web 界面）
+
+1. **① 连接飞牛影视**：填入飞牛后台地址（如 `http://192.168.1.100:5666`）、账号、密码，点「登录并读取媒体库」。成功后自动把该账号下的影视库名称和目录同步到下方列表。凭证只保存在本机 `config/config.json`（权限 600）。
+2. **② 选择影视库并下载**：勾选要下载弹幕的影视库（未勾选的库不会扫描），可点「保存设置」仅保存；或点「下载所选库（增量·近7天）」「下载所选库（全量）」立即运行。勾选「强制重新下载」会忽略缓存重新抓取。
+3. **③ 弹幕样式设置**：可调滚动行数（1–30）、速度（40–800 px/s）、字号、不透明度、固定弹幕时长。「保存设置」只影响之后新下载的弹幕；「保存并应用到已有弹幕」会把所选库里已有 `*_danmu].ass` 原地重排（保留文字、颜色与顶/底部弹幕）。
+4. **④ 手动下载单个片名**：输入片名与集数（电影留空），直接生成 ASS 到配置目录。
+5. **⑤ 弹弹play 凭证（可选）**：提高冷门/老剧匹配率，见下文。
+6. **任务队列与已完成**：左侧显示排队中/正在处理的视频，右侧显示最近完成的条目、结果状态与弹幕条数。
+
+顶部的**服务开关**可随时暂停/开启：暂停会中止当前扫描并禁用所有下载与重排，但 Web 页面仍可访问，方便恢复。
+
+## 命令行用法
+
+```bash
+# 扫描批量下载（增量 / 全量）
+python danmu_service.py --scan
+python danmu_service.py --scan --force
+
+# 只处理指定影视库（可重复；all 表示全部）
+python danmu_service.py --scan --lib 电影 --lib 动漫
+
+# 处理单个视频 / 手动下载片名
+python danmu_service.py --file "/vol2/1000/media/movie/xxx.mkv"
+python danmu_service.py --title 武林外传 --ep 1 --out ./test.ass
+
+# 生成后按新样式重排已有弹幕
+python danmu_service.py --restyle --lib 电视剧
+
+# 常驻：每 6 小时增量扫描 + Web 管理（容器默认启动方式）
+python danmu_service.py --daemon --interval 21600 --web 0.0.0.0:8099
+```
+
+## 配置文件说明（`config.json`）
+
+| 字段 | 说明 |
+| --- | --- |
+| `media_dirs` | 媒体根目录（容器内路径，需通过 `-v` 挂载） |
+| `libraries` | 影视库名称 → 目录映射；连接飞牛成功后可自动生成 |
+| `selected_libs` | Web 界面勾选的影视库 |
+| `sources` | 弹幕源顺序：`iqiyi`、`bilibili`、`dandanplay` |
+| `min_comments` | 某源命中弹幕数达到该值才采用，否则尝试下一个源 |
+| `workers` | 并发下载线程数 |
+| `recent_days` | 增量扫描的天数 |
+| `service_enabled` | 服务总开关 |
+| `ass` | ASS 样式：`font`、`font_size`、`opacity`、`max_lines`、`speed`、`duration` 等 |
+| `aliases` | 文件名 → 片名 的手动别名映射 |
+| `dandanplay` | `enabled`、`app_id`、`app_secret`（可在 Web 界面验证并保存） |
+| `fnos` | 飞牛地址/账号/密码/登录态（由 Web 界面写入） |
+
+## 关于弹弹play 凭证（可选）
+
+不填也能用爱奇艺和 B站两个免费源。弹弹play 能显著提升老剧、冷门番剧的匹配率，它要求开发者应用凭证：
+
+1. 打开 <https://dev.dandanplay.com> 注册开发者账号并登录；
+2. 完善开发者资料、通过邮箱验证；
+3. 「应用管理」→ 创建应用（用途写"个人 NAS 弹幕下载"），项目地址/联系方式需真实可验证；
+4. 审核通过后复制 **AppId（纯数字）** 与 **AppSecret（长字符串）**，填到 Web ⑤ 卡片点「验证并保存」。
+
+> 注意：AppId / AppSecret **不是**弹弹play 网站的账号密码。
+
+## 弹幕文件命名与兼容性
+
+- 生成的弹幕为 `<视频文件名>_danmu].ass`，与视频同目录同名，播放器（飞牛影视 / Emby / Jellyfin / PotPlayer）可直接加载为外挂字幕。
+- 已存在的同名字幕文件不会被覆盖；如果某个视频已有 `*_danmu].ass`（包括 Emby 弹幕插件生成的文件），默认直接复用。
+- 播放器需开启外挂字幕 / ASS 渲染才能看到滚动弹幕效果；若只显示静态字幕，可在播放器设置中调整 ASS 支持。
+
+## 安全提示
+
+- Web 管理界面没有登录鉴权，**请仅在可信局域网内使用**，不要把 8099 端口暴露到公网；如需外网访问请置于反向代理 + 认证之后。
+- `config/config.json` 会保存飞牛账号密码和弹弹play 密钥，请勿上传或分享该文件（已加入 `.gitignore`）。
+- 本项目仅用于个人自用媒体库的弹幕获取，请遵守相关网站服务条款及当地法律法规。
+
+## License
+
+[MIT](./LICENSE)

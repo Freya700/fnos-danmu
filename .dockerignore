@@ -1,0 +1,6 @@
+.git
+__pycache__
+*.pyc
+config/cache.json
+config/danmu.log
+*.ass
