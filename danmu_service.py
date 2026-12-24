@@ -2339,7 +2339,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 </div></div>
 
 <div class="card"><h2>③ 弹幕样式设置（显示区域 / 速度）</h2>
-<p class="muted">保存后对「新下载的弹幕」生效；点击「保存并应用到已有弹幕」可按新设置重排所选库中已生成的 ASS 文件，无需重新下载。显示区域决定弹幕铺满整屏、上半屏（半屏）还是上方三分之一屏，行数会按区域高度与字号自动适配；速度越大滚得越快。</p>
+<p class="muted">保存后对「新下载的弹幕」生效；点击「保存并应用到已有弹幕」可按新设置重排所选库中已生成的 ASS 文件，无需重新下载，<b>服务暂停时也可使用</b>（只改写本地 ASS 文件，不改动视频和外挂字幕）。显示区域决定弹幕铺满整屏、上半屏（半屏）还是上方三分之一屏，行数会按区域高度与字号自动适配；速度越大滚得越快。</p>
 <div class="fields">
 <label>显示区域 <select id="area" style="padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;background:#fff"><option value="full">全屏</option><option value="half">半屏（上半屏）</option><option value="third">三分之一屏</option></select></label>
 <label>滚动速度(px/s) <input type="number" id="speed" min="40" max="800" step="10"></label>
@@ -2348,7 +2348,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <label>固定弹幕时长(秒) <input type="number" id="duration" min="2" max="20" step="0.5"></label>
 </div>
 <button onclick="saveStyle(false)">保存设置</button>
-<button class="warn dl-btn" onclick="saveStyle(true)">保存并应用到已有弹幕</button>
+<button class="warn" onclick="saveStyle(true)">保存并应用到已有弹幕</button>
 </div>
 
 <div class="card"><h2>④ 手动下载单个片名</h2>
@@ -2477,8 +2477,7 @@ function saveLibs(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'
 function styleBody(){return {area:document.getElementById('area').value,
   speed:+document.getElementById('speed').value,font_size:+document.getElementById('font_size').value,
   opacity:+document.getElementById('opacity').value,duration:+document.getElementById('duration').value};}
-function saveStyle(restyle){if(restyle&&!serviceEnabled){msg.textContent='服务已暂停，请先开启服务';return;}
-  let libs=chosen();
+function saveStyle(restyle){let libs=chosen();
   if(restyle&&!libs.length){msg.textContent='请先勾选要应用的影视库';return;}
   fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({selected_libs:libs,ass:styleBody(),restyle:!!restyle})})
@@ -2678,7 +2677,7 @@ refresh();setInterval(refresh,4000);
                         msg.append(verify_msg)
                         log("弹弹play凭证校验：%s" % verify_msg)
                     save_config(CONFIG_PATH, cfg)
-                    if d.get("restyle") and cfg.get("service_enabled", True) and not state["restyle_running"]:
+                    if d.get("restyle") and not state["restyle_running"]:
                         libs = d.get("selected_libs", cfg.get("selected_libs"))
                         def bg():
                             state["restyle_running"] = True
