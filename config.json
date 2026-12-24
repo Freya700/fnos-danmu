@@ -1,24 +1,14 @@
 {
-  "media_dirs": [
-    "/vol2/1000/media"
-  ],
+  "media_dirs": ["/vol2/1000/media"],
   "libraries": {
     "电影": "/vol2/1000/media/movie",
     "电视剧": "/vol2/1000/media/tv series",
     "动漫": "/vol2/1000/media/animation"
   },
-  "selected_libs": [
-    "电影",
-    "电视剧",
-    "动漫"
-  ],
+  "selected_libs": ["电影", "电视剧", "动漫"],
   "cache_file": "/config/cache.json",
   "log_file": "/config/danmu.log",
-  "sources": [
-    "iqiyi",
-    "bilibili",
-    "dandanplay"
-  ],
+  "sources": ["iqiyi", "tencent", "youku", "mgtv", "bilibili", "dandanplay"],
   "min_comments": 10,
   "request_delay": 0.4,
   "workers": 3,

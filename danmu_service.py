@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 import zlib
 from collections import deque
 
@@ -76,26 +77,31 @@ def save_config(path, cfg):
 
 # ---------------------------------------------------------------- HTTP ----
 
-def http_bytes(url, referer=None, headers=None, timeout=25):
+def http_bytes(url, referer=None, headers=None, timeout=25, data=None):
     """用 curl 发起请求（兼容性/抗指纹优于 urllib），返回解压后的 bytes"""
     cmd = ["curl", "-s", "-L", "--compressed", "-m", str(timeout), "-H", "User-Agent: " + UA]
     if referer:
         cmd += ["-H", "Referer: " + referer]
     for h in (headers or []):
         cmd += ["-H", h]
+    if data is not None:
+        cmd += ["--data-binary", "@-"]
     cmd.append(url)
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+        kw = {}
+        if data is not None:
+            kw["input"] = data.encode("utf-8") if isinstance(data, str) else data
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5, **kw)
     except Exception as e:
         log("HTTP 失败 %s: %s" % (url[:120], e))
         return b""
-    data = p.stdout
-    if data[:2] == b"\x1f\x8b":
+    raw = p.stdout
+    if raw[:2] == b"\x1f\x8b":
         try:
-            data = gzip.decompress(data)
+            raw = gzip.decompress(raw)
         except Exception:
             pass
-    return data
+    return raw
 
 
 def http_json(url, referer=None, headers=None, timeout=25):
@@ -106,6 +112,42 @@ def http_json(url, referer=None, headers=None, timeout=25):
         return json.loads(raw.decode("utf-8", "replace"))
     except Exception:
         return {}
+
+
+def http_post_json(url, obj, referer=None, headers=None, timeout=25):
+    hdrs = ["Content-Type: application/json"] + list(headers or [])
+    body = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    raw = http_bytes(url, referer=referer, headers=hdrs, timeout=timeout, data=body)
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return {}
+
+
+def _strip_html(s):
+    return re.sub(r"<[^>]+>", "", str(s or ""))
+
+
+def _sample_even(items, limit):
+    """均匀抽样，避免单段弹幕过多（对齐插件的 ExtractToNumber 逻辑）"""
+    items = list(items)
+    n = len(items)
+    if n <= limit:
+        return items
+    step = (n + limit - 1) // limit
+    return [items[i] for i in range(0, n, step)][:limit]
+
+
+def _parallel_map(fn, seq, workers=3):
+    seq = list(seq)
+    if not seq:
+        return []
+    if len(seq) == 1 or workers <= 1:
+        return [fn(x) for x in seq]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(fn, seq))
 
 
 # ------------------------------------------------------- 飞牛影视连接 ----
@@ -423,6 +465,193 @@ def fetch_iqiyi(meta, cfg):
     return [], ""
 
 
+# --------------------------------------------------------------- 腾讯视频 ----
+
+TENCENT_HEADERS = [
+    "Referer: https://v.qq.com/",
+    "Origin: https://v.qq.com",
+    "Cookie: pgv_pvid=40b67e3b06027f3d; video_platform=2; vversion_name=8.2.95; video_bucketid=4; video_omgid=0a1ff6bc9407c0b1cff86ee5d359614d",
+]
+
+
+def tencent_candidates(meta):
+    title = meta["title"]
+    d = http_post_json(
+        "https://pbaccess.video.qq.com/trpc.videosearch.mobile_search.MultiTerminalSearch/MbSearch?vplatform=2",
+        {"filterValue": "", "retry": 0, "query": title, "pagenum": 0, "pagesize": 20,
+         "adRequestInfo": "", "sdkRequestInfo": ""},
+        headers=TENCENT_HEADERS, timeout=20)
+    data = d.get("data") or {}
+    boxes = [((data.get("normalList") or {}).get("itemList") or [])]
+    for ab in (data.get("areaBoxList") or []):
+        boxes.append(ab.get("itemList") or [])
+    out, seen = [], set()
+    for box in boxes:
+        for it in box:
+            vi = it.get("videoInfo") or {}
+            cid = str((it.get("doc") or {}).get("id") or "")
+            if not vi or not cid or cid in seen or vi.get("videoDoc") is not None:
+                continue
+            sites = vi.get("playSites") or []
+            if sites and not any(s.get("enName") == "qq" for s in sites):
+                continue
+            t = _strip_html(vi.get("title", ""))
+            if not t:
+                continue
+            if meta.get("is_movie") and vi.get("typeName") != "电影":
+                continue
+            if not meta.get("is_movie") and vi.get("typeName") == "电影":
+                continue
+            sc = similarity(title, t)
+            yr = vi.get("year")
+            if meta.get("year") and yr and str(yr).isdigit() and int(meta["year"]) == int(yr):
+                sc += 0.08
+            seen.add(cid)
+            out.append((sc, cid, t, vi.get("typeName") or "", yr))
+    out.sort(key=lambda x: -x[0])
+    return out[:6]
+
+
+def tencent_episodes(cid):
+    url = ("https://pbaccess.video.qq.com/trpc.universal_backend_service.page_server_rpc.PageServer/"
+           "GetPageData?video_appid=3000010&vplatform=2")
+    eps, next_ctx, last_id = [], "", ""
+    for _ in range(6):
+        page = {"page_type": "detail_operation", "page_id": "vsite_episode_list", "id_type": "1",
+                "page_size": "100", "cid": cid, "lid": "0", "req_from": "web_mobile"}
+        if next_ctx:
+            page["page_context"] = next_ctx
+        d = http_post_json(url, {"has_cache": 1, "page_params": page}, headers=TENCENT_HEADERS, timeout=25)
+        try:
+            arr = d["data"]["module_list_datas"][0]["module_datas"][0]["item_data_lists"]["item_datas"]
+        except Exception:
+            break
+        items = []
+        for x in (arr or []):
+            p = x.get("item_params") or {}
+            t = str(p.get("title") or "")
+            if not p.get("vid") or p.get("is_trailer") == "1":
+                continue
+            if any(w in t for w in ("直拍", "彩蛋", "直播回顾")):
+                continue
+            items.append(p)
+        if not items or items[-1].get("vid") == last_id:
+            break
+        eps.extend(items)
+        last_id = items[-1].get("vid")
+        if len(arr or []) == 100:
+            begin = len(eps) + 1
+            next_ctx = "episode_begin=%d&episode_end=%d&episode_step=100" % (begin, begin + 99)
+        else:
+            break
+    return eps
+
+
+def tencent_danmu(vid, delay=0.05):
+    base = http_json("https://dm.video.qq.com/barrage/base/" + vid, referer="https://v.qq.com/", timeout=20)
+    idx = base.get("segment_index") or {}
+    if not idx:
+        return []
+    try:
+        start = int(base.get("segment_start") or 0)
+        span = int(base.get("segment_span") or 30000)
+    except (TypeError, ValueError):
+        start, span = 0, 30000
+    keys = []
+    if span > 0:
+        i = start
+        while str(i) in idx and len(keys) < 3000:
+            keys.append(str(i))
+            i += span
+    else:
+        keys = sorted(idx.keys(), key=lambda k: int(k))
+    def fetch_seg(k):
+        name = (idx.get(k) or {}).get("segment_name")
+        if not name:
+            return []
+        d = http_json("https://dm.video.qq.com/barrage/segment/%s/%s" % (vid, name),
+                      referer="https://v.qq.com/", timeout=20)
+        return d.get("barrage_list") or []
+
+    comments = []
+    for items in _parallel_map(fetch_seg, keys, 4):
+        for c in _sample_even(items, 100):
+            text = str(c.get("content") or "").replace("VIP :", "").strip()
+            if not text:
+                continue
+            try:
+                t = float(c.get("time_offset") or 0) / 1000.0
+            except (TypeError, ValueError):
+                continue
+            color, mode = "ffffff", 0
+            cs = c.get("content_style")
+            if isinstance(cs, str) and cs:
+                try:
+                    cs = json.loads(cs)
+                except Exception:
+                    cs = None
+            if isinstance(cs, dict):
+                col = str(cs.get("color") or "").strip().lstrip("#")
+                if re.fullmatch(r"[0-9a-fA-F]{6}", col):
+                    color = col.lower()
+                pos = cs.get("position")
+                if pos == 2:
+                    mode = 1
+                elif pos == 3:
+                    mode = 2
+            comments.append({"time": t, "text": text, "color": color, "mode": mode})
+    return comments
+
+
+def fetch_tencent(meta, cfg):
+    delay = cfg.get("request_delay", 0.4)
+    mk = "tencent:" + meta["title"]
+    cached = META.get(mk)
+    if cached and time.time() - cached.get("ts", 0) < META_TTL:
+        vid = (cached.get("eps") or {}).get("movie" if meta["is_movie"] else str(meta["episode"]))
+        if vid:
+            comments = tencent_danmu(vid, delay=min(delay, 0.1))
+            if len(comments) >= cfg.get("min_comments", 10):
+                log("  腾讯视频命中(缓存): %s 第%s集 (%d 条)" % (meta["title"], meta["episode"], len(comments)))
+                return comments, "tencent:%s" % vid
+        return [], ""
+    eps_map, chosen_cid, chosen_vid, chosen_title = {}, "", "", ""
+    for sc, cid, title, type_name, year in tencent_candidates(meta):
+        if sc < 0.5:
+            continue
+        eps = tencent_episodes(cid)
+        if not eps:
+            continue
+        ep_map, pick = {}, None
+        for i, e in enumerate(eps, 1):
+            m = re.search(r"(\d+)", str(e.get("title") or ""))
+            num = str(int(m.group(1))) if m else str(i)
+            ep_map.setdefault(num, str(e.get("vid")))
+        if meta["is_movie"]:
+            pick = eps[0]
+            ep_map["movie"] = str(pick.get("vid"))
+        else:
+            ep = meta["episode"]
+            if ep is not None:
+                pick = next((e for e in eps if str(e.get("vid")) == ep_map.get(str(ep))), None)
+                if pick is None and 1 <= ep <= len(eps):
+                    pick = eps[ep - 1]
+        if not pick:
+            continue
+        eps_map, chosen_cid = ep_map, cid
+        chosen_vid, chosen_title = str(pick.get("vid")), title
+        break
+    if not chosen_vid:
+        META[mk] = {"ts": time.time(), "eps": {}}
+        return [], ""
+    META[mk] = {"ts": time.time(), "eps": eps_map, "cid": chosen_cid}
+    comments = tencent_danmu(chosen_vid, delay=min(delay, 0.1))
+    if len(comments) >= cfg.get("min_comments", 10):
+        log("  腾讯视频命中: %s / %s (%d 条)" % (chosen_title, meta["episode"], len(comments)))
+        return comments, "tencent:%s" % chosen_vid
+    return [], ""
+
+
 # ---------------------------------------------------------------- B 站 ----
 
 def bilibili_candidates(meta):
@@ -481,7 +710,8 @@ def bilibili_danmu(bvid, delay=0.3):
         if not text:
             continue
         color_hex = "%02x%02x%02x" % ((color >> 16) & 255, (color >> 8) & 255, color & 255)
-        bmode = 1 if mode == 1 else (2 if mode == 4 else (0 if mode == 5 else 1))
+        # B站弹幕模式：1/2/3 滚动，4 底部，5 顶部；内部约定 0=滚动 1=顶部 2=底部
+        bmode = 2 if mode == 4 else (1 if mode == 5 else 0)
         comments.append({"time": tm, "text": text, "color": color_hex, "mode": bmode})
     if delay:
         time.sleep(delay)
@@ -503,6 +733,512 @@ def fetch_bilibili(meta, cfg):
             return comments, "bilibili:%s" % bvid
         time.sleep(delay)
     META[mk] = time.time()
+    return [], ""
+
+
+# ------------------------------------------------------------------ 优酷 ----
+
+YOUKU_APPKEY = "24679788"
+YOUKU_MSIGN_SALT = "MkmC9SoIw6xCkSKHhJ7b5D2r51kBiREr"
+YOUKU_LOCK = threading.Lock()
+YOUKU_TOKENS = {"ts": 0.0, "cna": "", "token": "", "cookie": ""}
+
+
+def _parse_set_cookies(raw):
+    out = {}
+    for line in str(raw or "").splitlines():
+        m = re.match(r"(?i)^set-cookie: *([^=]+)=([^;]+)", line.strip())
+        if m:
+            out[m.group(1).strip()] = m.group(2).strip()
+    return out
+
+
+def _curl_head(url, referer=None, timeout=15):
+    cmd = ["curl", "-s", "-i", "-m", str(timeout), "-H", "User-Agent: " + UA]
+    if referer:
+        cmd += ["-H", "Referer: " + referer]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout + 5)
+        return p.stdout.decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def youku_tokens(force=False):
+    """获取 cna 与 mtop 令牌 Cookie（对标插件 YoukuApi.EnsureTokenCookie）"""
+    with YOUKU_LOCK:
+        t = YOUKU_TOKENS
+        if not force and t["token"] and t["cna"] and time.time() - t["ts"] < 1500:
+            return t["cna"], t["token"], t["cookie"]
+        cna = _parse_set_cookies(_curl_head("https://log.mmstat.com/eg.js")).get("cna", "")
+        ck = _parse_set_cookies(_curl_head(
+            "https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=" + YOUKU_APPKEY))
+        token = ck.get("_m_h5_tk", "").split("_")[0]
+        cookie = "; ".join("%s=%s" % (k, v) for k, v in ck.items())
+        if cna and token:
+            t.update({"ts": time.time(), "cna": cna, "token": token, "cookie": cookie})
+        return cna, token, cookie
+
+
+def youku_candidates(meta):
+    title = meta["title"]
+    url = "https://search.youku.com/api/search?" + urllib.parse.urlencode({
+        "keyword": title, "userAgent": UA, "site": 1, "categories": 0, "ftype": 0, "ob": 0, "pg": 1})
+    d = http_json(url, referer="https://so.youku.com/", timeout=20)
+    out = []
+    for comp in (d.get("pageComponentList") or []):
+        cd = comp.get("commonData") or {}
+        td = cd.get("titleDTO") or {}
+        if not cd or not td or cd.get("hasYouku") != 1 or cd.get("isYouku") != 1:
+            continue
+        display = str(td.get("displayName") or "")
+        if any(w in display for w in ("中配版", "抢先看", "非正片", "解读", "揭秘", "赏析", "《")):
+            continue
+        t = re.sub(r"\[.+?\]|\(.+?\)|【.+?】", "", display)
+        feat = str(cd.get("feature") or "")
+        ym = re.search(r"(?:18|19|20)\d{2}", feat)
+        year = int(ym.group(0)) if ym else None
+        is_movie = "电影" in feat
+        if bool(meta.get("is_movie")) != is_movie:
+            continue
+        sc = similarity(title, t)
+        if meta.get("year") and year and int(meta["year"]) == year:
+            sc += 0.08
+        sid = str(cd.get("showId") or "")
+        if sid:
+            out.append((sc, sid, t, year, int(cd.get("episodeTotal") or 0)))
+    out.sort(key=lambda x: -x[0])
+    return out[:6]
+
+
+def youku_episodes(show_id):
+    eps, page = [], 1
+    while page <= 8:
+        url = ("https://openapi.youku.com/v2/shows/videos.json?client_id=53e6cc67237fc59a"
+               "&package=com.huawei.hwvplayer.youku&ext=show&show_id=%s&page=%d&count=20" % (show_id, page))
+        d = http_json(url, referer="https://v.youku.com/", timeout=20)
+        arr = d.get("videos") or []
+        if not arr:
+            break
+        total = int(d.get("total") or 0)
+        variety = str(arr[0].get("category") or "") in ("综艺", "娱乐")
+        for v in arr:
+            t = str(v.get("title") or "")
+            if "彩蛋" in t:
+                continue
+            if variety:
+                if "：" in t and t.split("：")[0].strip() not in ("上", "中", "下"):
+                    continue
+                if v.get("category") == "娱乐":
+                    continue
+            eps.append(v)
+        if page * 20 >= total:
+            break
+        page += 1
+        time.sleep(0.15)
+    return eps
+
+
+def youku_pick_episode(eps, meta):
+    if not eps:
+        return None
+    if meta.get("is_movie"):
+        return eps[0]
+    ep = meta.get("episode")
+    if ep is None:
+        return None
+    for v in eps:
+        if str(v.get("seq")) == str(ep):
+            return v
+    for v in eps:
+        t = str(v.get("title") or "")
+        if re.search(r"第\s*0*%d\s*[集话]" % ep, t) or re.search(r"(?:^|\D)0*%d$" % ep, t):
+            return v
+    if 1 <= ep <= len(eps):
+        return eps[ep - 1]
+    return None
+
+
+def youku_segment(vid, mat, cna, token, cookie):
+    msg = {"pid": 0, "ctype": 10004, "sver": "3.1.0", "cver": "v1.0", "ctime": int(time.time() * 1000),
+           "guid": cna, "vid": vid, "mat": mat, "mcount": 1, "type": 1}
+    ordered = {k: msg[k] for k in sorted(msg)}
+    msg_enc = base64.b64encode(json.dumps(ordered, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).decode()
+    msg["msg"] = msg_enc
+    msg["sign"] = hashlib.md5((msg_enc + YOUKU_MSIGN_SALT).encode()).hexdigest()
+    data = json.dumps(msg, separators=(",", ":"), ensure_ascii=False)
+    t = str(int(time.time() * 1000))
+    sig = hashlib.md5(("%s&%s&%s&%s" % (token, t, YOUKU_APPKEY, data)).encode()).hexdigest()
+    qs = urllib.parse.urlencode({
+        "jsv": "2.7.0", "appKey": YOUKU_APPKEY, "t": t, "sign": sig, "api": "mopen.youku.danmu.list",
+        "v": "1.0", "type": "originaljson", "dataType": "jsonp", "timeout": "20000", "jsonpIncPrefix": "utility"})
+    url = "https://acs.youku.com/h5/mopen.youku.danmu.list/1.0/?" + qs
+    raw = http_bytes(url, referer="https://v.youku.com/",
+                     headers=["Cookie: " + cookie, "Content-Type: application/x-www-form-urlencoded"],
+                     timeout=20, data="data=" + urllib.parse.quote(data))
+    try:
+        j = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return [], "parse"
+    ret = " ".join(str(x) for x in (j.get("ret") or []))
+    inner = (j.get("data") or {}).get("result") if isinstance(j.get("data"), dict) else None
+    if inner:
+        try:
+            cj = json.loads(inner) if isinstance(inner, str) else inner
+            return ((cj.get("data") or {}).get("result") or []), ""
+        except Exception:
+            return [], "parse"
+    if "TOKEN" in ret.upper() or "令牌" in ret:
+        return [], "token"
+    return [], ret or "empty"
+
+
+def youku_danmu(vid, delay=0.05):
+    cna, token, cookie = youku_tokens()
+    basic = http_json("https://openapi.youku.com/v2/videos/show_basic.json?client_id=53e6cc67237fc59a"
+                      "&package=com.huawei.hwvplayer.youku&video_id=%s" % vid,
+                      referer="https://v.youku.com/", timeout=20)
+    try:
+        dur = float(basic.get("duration") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    total = min(600, int(dur // 60) + 1)
+
+    def fetch_mat(mat):
+        try:
+            return youku_segment(vid, mat, cna, token, cookie)
+        except Exception:
+            return [], "err"
+
+    results = _parallel_map(fetch_mat, range(total), 3)
+    if any(err == "token" for _, err in results):
+        cna, token, cookie = youku_tokens(force=True)
+        for i, (items, err) in enumerate(results):
+            if err == "token":
+                try:
+                    results[i] = youku_segment(vid, i, cna, token, cookie)
+                except Exception:
+                    results[i] = ([], "err")
+    comments = []
+    for items, err in results:
+        for c in _sample_even(items, 200):
+            text = str(c.get("content") or "").strip()
+            if not text:
+                continue
+            try:
+                t = float(c.get("playat") or 0) / 1000.0
+            except (TypeError, ValueError):
+                continue
+            color = "ffffff"
+            prop = c.get("propertis")
+            if isinstance(prop, str) and prop:
+                try:
+                    prop = json.loads(prop)
+                except Exception:
+                    prop = None
+            if isinstance(prop, dict) and prop.get("color") is not None:
+                try:
+                    rgb = int(prop["color"])
+                    color = "%02x%02x%02x" % ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+                except (TypeError, ValueError):
+                    pass
+            comments.append({"time": t, "text": text, "color": color, "mode": 0})
+    return comments
+
+
+def fetch_youku(meta, cfg):
+    delay = cfg.get("request_delay", 0.4)
+    mk = "youku:" + meta["title"]
+    cached = META.get(mk)
+    if cached and time.time() - cached.get("ts", 0) < META_TTL:
+        vid = (cached.get("eps") or {}).get("movie" if meta["is_movie"] else str(meta["episode"]))
+        if vid:
+            comments = youku_danmu(vid, delay=min(delay, 0.08))
+            if len(comments) >= cfg.get("min_comments", 10):
+                log("  优酷命中(缓存): %s 第%s集 (%d 条)" % (meta["title"], meta["episode"], len(comments)))
+                return comments, "youku:%s" % vid
+        return [], ""
+    eps_map, chosen, chosen_title = {}, None, ""
+    for sc, sid, title, year, total in youku_candidates(meta):
+        if sc < 0.5:
+            continue
+        eps = youku_episodes(sid)
+        if not eps:
+            continue
+        pick = youku_pick_episode(eps, meta)
+        if not pick:
+            continue
+        ep_map = {}
+        for i, e in enumerate(eps, 1):
+            ep_map.setdefault(str(e.get("seq") or i), str(e.get("id")))
+        if meta["is_movie"]:
+            ep_map["movie"] = str(eps[0].get("id"))
+        eps_map, chosen, chosen_title = ep_map, pick, title
+        break
+    if not chosen or not chosen.get("id"):
+        META[mk] = {"ts": time.time(), "eps": {}}
+        return [], ""
+    vid = str(chosen.get("id"))
+    META[mk] = {"ts": time.time(), "eps": eps_map}
+    comments = youku_danmu(vid, delay=min(delay, 0.08))
+    if len(comments) >= cfg.get("min_comments", 10):
+        log("  优酷命中: %s / %s (%d 条)" % (chosen_title, chosen.get("title", ""), len(comments)))
+        return comments, "youku:%s" % vid
+    return [], ""
+
+
+# ---------------------------------------------------------------- 芒果TV ----
+
+MGTV_SECRET = "xHAa3YZflWLogZUOzl"
+
+
+def _encode_uri(s):
+    return urllib.parse.quote(str(s), safe=";,/?:@&=+$#-_.!~*'()")
+
+
+def mgtv_search(keyword):
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    params = [("allowedRC", "1"), ("src", "mgtv"), ("did", str(uuid.uuid4())), ("timestamp", ts),
+              ("signVersion", "1"), ("signNonce", uuid.uuid4().hex), ("q", keyword), ("pn", "1"),
+              ("pc", "30"), ("uid", ""), ("corr", "0"), ("_support", "10000000")]
+    sign_q = "&".join("%s=%s" % (_encode_uri(k), _encode_uri(v)) for k, v in sorted(params, key=lambda kv: kv[0]) if v)
+    sig = hashlib.md5((MGTV_SECRET + sign_q + MGTV_SECRET).encode("utf-8")).hexdigest()
+    query = "&".join("%s=%s" % (urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(v, safe="-_.~"))
+                     for k, v in params)
+    return http_json("https://mobileso.bz.mgtv.com/pc/search/v2?" + query + "&signature=" + sig,
+                     referer="https://www.mgtv.com/", timeout=20)
+
+
+def mgtv_candidates(meta):
+    d = mgtv_search(meta["title"])
+    out, seen = [], set()
+    for c in ((d.get("data") or {}).get("contents") or []):
+        kind = c.get("type")
+        items = []
+        data = c.get("data") or {}
+        if kind in ("serial", "movie"):
+            if data:
+                items.append(data)
+        elif kind == "program":
+            for y in (data.get("yearList") or []):
+                items.append(y)
+        for it in items:
+            title = _strip_html(it.get("title") or it.get("hitTitle") or "").strip()
+            if not title:
+                continue
+            sources = it.get("sourceList") or []
+            url = ""
+            for src in sources:
+                if src.get("source") == "imgo" and src.get("url"):
+                    url = src["url"]
+                    break
+            if not url:
+                for src in sources:
+                    if src.get("url"):
+                        url = src["url"]
+                        break
+            m = re.search(r"/(?:b|h)/(\d+)", str(url))
+            cid = m.group(1) if m else str(it.get("id") or "")
+            if not cid or cid in seen:
+                continue
+            type_name = ""
+            for desc in (it.get("desc") or []):
+                if desc.get("label") == "类型":
+                    type_name = str(desc.get("text") or "")
+                    break
+            if meta.get("is_movie") and "电影" not in type_name:
+                continue
+            if not meta.get("is_movie") and type_name == "电影":
+                continue
+            year = None
+            raw_year = it.get("year")
+            if raw_year and str(raw_year).isdigit():
+                year = int(raw_year)
+            else:
+                for src in sources:
+                    ym = re.search(r"year=(\d{4})", str(src.get("moreUrl") or ""))
+                    if ym:
+                        year = int(ym.group(1))
+                        break
+            sc = similarity(meta["title"], title)
+            if meta.get("year") and year and int(meta["year"]) == year:
+                sc += 0.08
+            seen.add(cid)
+            out.append((sc, cid, title, year))
+    out.sort(key=lambda x: -x[0])
+    return out[:6]
+
+
+def _mgtv_ep_num(x):
+    for key in ("t2", "t1"):
+        m = re.search(r"第\s*(\d+)\s*集", str(x.get(key) or ""))
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def mgtv_episodes(cid):
+    base = "https://pcweb.api.mgtv.com/variety/showlist?allowedRC=1&collection_id=%s&page=1&_support=10000000" % cid
+    d = http_json(base + "&month=", referer="https://www.mgtv.com/", timeout=20)
+    data = d.get("data") or {}
+    items = list(data.get("list") or [])
+    months = []
+    for tab in (data.get("tab_m") or data.get("tabs") or []):
+        m = tab.get("m") or tab.get("month")
+        if m and m not in months:
+            months.append(m)
+    for m in months:
+        d2 = http_json(base + "&month=" + str(m), referer="https://www.mgtv.com/", timeout=20)
+        items.extend((d2.get("data") or {}).get("list") or [])
+        time.sleep(0.12)
+    seen, eps = set(), []
+    for it in items:
+        vid = str(it.get("video_id") or "")
+        if not vid or vid in seen:
+            continue
+        src = str(it.get("sourceClipId") or it.get("src_clip_id") or cid)
+        if src != str(cid):
+            continue
+        seen.add(vid)
+        eps.append(it)
+    if any(_mgtv_ep_num(x) for x in eps):
+        eps.sort(key=lambda x: (_mgtv_ep_num(x) or 99999, int(x.get("video_id") or 0)))
+    else:
+        eps.sort(key=lambda x: int(x.get("video_id") or 0))
+    return eps
+
+
+def _mgtv_total_minutes(s):
+    s = str(s or "").strip()
+    parts = s.split(":")
+    try:
+        nums = [float(x) for x in parts]
+    except ValueError:
+        return 60
+    if len(nums) == 2:
+        sec = nums[0] * 60 + nums[1]
+    elif len(nums) == 3:
+        sec = nums[0] * 3600 + nums[1] * 60 + nums[2]
+    else:
+        return 60
+    return int(sec // 60) + (1 if sec % 60 else 0)
+
+
+def _mgtv_parse_comments(items):
+    out = []
+    for c in _sample_even(items, 200):
+        text = str(c.get("content") or "").strip()
+        if not text:
+            continue
+        try:
+            t = float(c.get("time") or 0) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        color = "ffffff"
+        v2 = c.get("v2_color")
+        cl = v2.get("color_left") if isinstance(v2, dict) else None
+        if isinstance(cl, dict):
+            try:
+                r, g, b = int(cl.get("r", 255)), int(cl.get("g", 255)), int(cl.get("b", 255))
+                if min(r, g, b) >= 0:
+                    color = "%02x%02x%02x" % (min(255, r), min(255, g), min(255, b))
+            except (TypeError, ValueError):
+                pass
+        out.append({"time": t, "text": text, "color": color, "mode": 0})
+    return out
+
+
+def mgtv_danmu(cid, vid, delay=0.05):
+    ctl = http_json("https://galaxy.bz.mgtv.com/getctlbarrage?version=8.1.39&abroad=0&uuid=&os=10.15.7"
+                    "&platform=0&mac=&vid=%s&pid=&cid=%s&ticket=" % (vid, cid),
+                    referer="https://www.mgtv.com/", timeout=20)
+    data = ctl.get("data") or {}
+    version = str(data.get("cdn_version") or "")
+    hosts = [h.strip() for h in str(data.get("cdn_list") or "").split(",") if h.strip() and "-ws" not in h]
+    host = hosts[0] if hosts else "bullet-ali.hitv.com"
+    comments = []
+    if version:
+        info = http_json("https://pcweb.api.mgtv.com/video/info?allowedRC=1&cid=%s&vid=%s&change=3"
+                         "&datatype=1&type=1&_support=10000000" % (cid, vid),
+                         referer="https://www.mgtv.com/", timeout=20)
+        total_min = _mgtv_total_minutes(((info.get("data") or {}).get("info") or {}).get("time") or "")
+
+        def fetch_seg(i):
+            d = http_json("https://%s/%s/%d.json" % (host, version, i), referer="https://www.mgtv.com/", timeout=20)
+            return (d.get("data") or {}).get("items")
+
+        for items in _parallel_map(fetch_seg, range(max(1, min(total_min, 300))), 4):
+            if items:
+                comments.extend(_mgtv_parse_comments(items))
+        return comments
+    # 回退：opbarrage 分段接口
+    tm = 0
+    for _ in range(150):
+        d = http_json("https://galaxy.bz.mgtv.com/cdn/opbarrage?vid=%s&pid=&cid=%s&ticket=&time=%d&allowedRC=1"
+                      % (vid, cid, tm), referer="https://www.mgtv.com/", timeout=20)
+        dd = d.get("data") or {}
+        items = dd.get("items")
+        if not items:
+            break
+        comments.extend(_mgtv_parse_comments(items))
+        tm = int(dd.get("next") or 0)
+        if tm <= 0:
+            break
+        if delay:
+            time.sleep(delay)
+    return comments
+
+
+def fetch_mgtv(meta, cfg):
+    delay = cfg.get("request_delay", 0.4)
+    mk = "mgtv:" + meta["title"]
+    cached = META.get(mk)
+    if cached and time.time() - cached.get("ts", 0) < META_TTL:
+        entry = (cached.get("eps") or {}).get("movie" if meta["is_movie"] else str(meta["episode"]))
+        if entry and "," in entry:
+            cid, vid = entry.split(",", 1)
+            comments = mgtv_danmu(cid, vid, delay=min(delay, 0.08))
+            if len(comments) >= cfg.get("min_comments", 10):
+                log("  芒果TV命中(缓存): %s 第%s集 (%d 条)" % (meta["title"], meta["episode"], len(comments)))
+                return comments, "mgtv:%s:%s" % (cid, vid)
+        return [], ""
+    eps_map, chosen_cid, chosen_vid, chosen_title = {}, "", "", ""
+    for sc, cid, title, year in mgtv_candidates(meta):
+        if sc < 0.5:
+            continue
+        eps = mgtv_episodes(cid)
+        if not eps:
+            continue
+        ep_map, pick = {}, None
+        for i, e in enumerate(eps, 1):
+            num = _mgtv_ep_num(e) or i
+            ep_map.setdefault(str(num), "%s,%s" % (cid, e.get("video_id")))
+        if meta["is_movie"]:
+            pick = eps[0]
+            ep_map["movie"] = "%s,%s" % (cid, pick.get("video_id"))
+        else:
+            ep = meta["episode"]
+            if ep is not None:
+                for e in eps:
+                    if (_mgtv_ep_num(e) or 0) == ep:
+                        pick = e
+                        break
+                if pick is None and 1 <= ep <= len(eps):
+                    pick = eps[ep - 1]
+        if not pick:
+            continue
+        eps_map, chosen_cid = ep_map, cid
+        chosen_vid, chosen_title = str(pick.get("video_id")), title
+        break
+    if not chosen_vid:
+        META[mk] = {"ts": time.time(), "eps": {}}
+        return [], ""
+    META[mk] = {"ts": time.time(), "eps": eps_map}
+    comments = mgtv_danmu(chosen_cid, chosen_vid, delay=min(delay, 0.08))
+    if len(comments) >= cfg.get("min_comments", 10):
+        log("  芒果TV命中: %s / %s (%d 条)" % (chosen_title, meta["episode"], len(comments)))
+        return comments, "mgtv:%s:%s" % (chosen_cid, chosen_vid)
     return [], ""
 
 
@@ -554,7 +1290,7 @@ def fetch_dandanplay(meta, cfg):
             continue
         rgb = int(c.get("color", 16777215))
         color_hex = "%02x%02x%02x" % ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
-        bmode = 1 if mode == 1 else (2 if mode == 4 else (0 if mode == 5 else 1))
+        bmode = 2 if mode == 4 else (1 if mode == 5 else 0)  # 4 底部 / 5 顶部 / 其余滚动
         comments.append({"time": tm, "text": c.get("text", ""), "color": color_hex, "mode": bmode})
     if len(comments) >= cfg.get("min_comments", 10):
         log("  弹弹play命中: %s / %s (%d 条)" % (best[2], best[3], len(comments)))
@@ -564,7 +1300,9 @@ def fetch_dandanplay(meta, cfg):
     return [], ""
 
 
-FETCHERS = {"iqiyi": fetch_iqiyi, "bilibili": fetch_bilibili, "dandanplay": fetch_dandanplay}
+FETCHERS = {"iqiyi": fetch_iqiyi, "tencent": fetch_tencent, "youku": fetch_youku,
+            "mgtv": fetch_mgtv, "bilibili": fetch_bilibili, "dandanplay": fetch_dandanplay}
+DEFAULT_SOURCES = ["iqiyi", "tencent", "youku", "mgtv", "bilibili", "dandanplay"]
 
 
 # ----------------------------------------------------------- ASS 生成 ----
@@ -1003,7 +1741,7 @@ def process_video(path, cfg, cache, force=False):
     log("处理: %s -> 片名=%s 季=%s 集=%s 电影=%s" % (
         os.path.basename(path), meta["title"], meta["season"], meta["episode"], meta["is_movie"]))
     comments, src = [], ""
-    for name in cfg.get("sources", ["iqiyi", "bilibili", "dandanplay"]):
+    for name in cfg.get("sources", DEFAULT_SOURCES):
         fn = FETCHERS.get(name)
         if not fn:
             continue
