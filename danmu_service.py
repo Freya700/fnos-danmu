@@ -45,6 +45,7 @@ SCAN_LOCK = threading.Lock()
 SCAN_STOP = threading.Event()
 WEB_STATE = {"running": False, "restyle_running": False}
 LAST_DISCOVER = {"ts": 0.0, "mode": "local", "api": False, "api_files": 0, "queued": 0}
+WATCH_STATE = {"active": False, "files": 0, "pending": 0, "dirs": 0, "last_event": ""}
 TASK_LOCK = threading.Lock()
 CACHE_LOCK = threading.RLock()   # 保护 cache / META，避免多线程下载时 "dictionary changed size during iteration"
 TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
@@ -107,6 +108,49 @@ def release_slot():
 def wake_slots():
     with CONC_COND:
         CONC_COND.notify_all()
+
+
+def normalize_scan_mode(v):
+    s = str(v or "").strip().lower()
+    if s in ("realtime", "watch", "monitor", "实时", "实时监控", "实时监控模式"):
+        return "realtime"
+    return "interval"
+
+
+def scan_interval_min(cfg):
+    try:
+        v = int(float((cfg or {}).get("scan_interval_min", 360)))
+    except (TypeError, ValueError):
+        v = 360
+    return max(1, min(10080, v))
+
+
+def format_interval(mins):
+    mins = int(mins or 0)
+    if mins >= 1440 and mins % 1440 == 0:
+        return "%d 天" % (mins // 1440)
+    if mins >= 60 and mins % 60 == 0:
+        return "%d 小时" % (mins // 60)
+    return "%d 分钟" % mins
+
+
+def init_scan_settings(cfg, cli_interval=None):
+    """确保配置里存在扫盘模式与间隔（默认定时每 6 小时；旧配置自动补全）"""
+    changed = False
+    m = normalize_scan_mode(cfg.get("scan_mode", "interval"))
+    if cfg.get("scan_mode") != m:
+        cfg["scan_mode"] = m
+        changed = True
+    if "scan_interval_min" not in cfg:
+        sec = cli_interval if cli_interval else 21600
+        cfg["scan_interval_min"] = max(1, min(10080, int(round(float(sec) / 60.0)) or 1))
+        changed = True
+    else:
+        v = scan_interval_min(cfg)
+        if cfg.get("scan_interval_min") != v:
+            cfg["scan_interval_min"] = v
+            changed = True
+    return changed
 
 
 EP_SXXEXX_RE = re.compile(r"(?i)S(\d{1,2})\s*[._\- ]?\s*E(\d{1,4})")
@@ -2281,13 +2325,14 @@ def sync_meta(cache):
             cache["@" + k] = v
 
 
-def run_scan(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
+def run_scan(cfg, cache, limit=None, force=False, recent_days=None, libs=None, explicit_files=None):
     if not SCAN_LOCK.acquire(blocking=False):
         log("已有扫描任务进行中，跳过本次任务")
-        return {}
+        return None
     WEB_STATE["running"] = True
     try:
-        return _run_scan_locked(cfg, cache, limit=limit, force=force, recent_days=recent_days, libs=libs)
+        return _run_scan_locked(cfg, cache, limit=limit, force=force, recent_days=recent_days, libs=libs,
+                                explicit_files=explicit_files)
     finally:
         WEB_STATE["running"] = False
         SCAN_LOCK.release()
@@ -2365,29 +2410,36 @@ def process_tracked(path, cfg, cache, force):
         release_slot()
 
 
-def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
+def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs=None, explicit_files=None):
     names, dirs = resolve_libs(cfg, libs)
-    log("目标影视库: %s" % (", ".join(names) if names else "无"))
-    local_videos = scan_videos(dirs)
-    if recent_days:
-        cutoff = time.time() - recent_days * 86400
-        local_recent = [p for p in local_videos if os.stat(p).st_mtime >= cutoff]
+    if explicit_files is not None:
+        # 实时监控模式：只处理本次发现的新增/变更文件，不走全库枚举与飞牛 API
+        videos = sorted(set(os.path.abspath(p) for p in explicit_files if os.path.isfile(p)))
+        log("实时监控待处理视频 %d 个" % len(videos))
+        if not videos:
+            return {"ok": 0, "exists": 0, "skip": 0, "miss": 0, "no-title": 0, "comments": 0}
     else:
-        local_recent = local_videos
-    api_paths, api_err = fnos_discover(cfg, names, recent_days)
-    api_ok = api_paths is not None
-    if api_ok:
-        videos = sorted(set(local_recent) | set(api_paths))
-        log("检测新增：飞牛 API 入库记录 %d 个 + 本地目录（%s）%d 个，合并去重 %d 个视频" % (
-            len(api_paths), ("最近 %d 天" % recent_days) if recent_days else "全量",
-            len(local_recent), len(videos)))
-    else:
-        videos = local_recent
-        log("检测新增：飞牛 API 不可用（%s），回退本地目录扫描 %d 个视频%s" % (
-            api_err, len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
-    LAST_DISCOVER.update({"ts": time.time(), "mode": "fnos_api+local" if api_ok else "local",
-                          "api": api_ok, "api_files": len(api_paths or []), "queued": len(videos),
-                          "recent_days": recent_days})
+        log("目标影视库: %s" % (", ".join(names) if names else "无"))
+        local_videos = scan_videos(dirs)
+        if recent_days:
+            cutoff = time.time() - recent_days * 86400
+            local_recent = [p for p in local_videos if os.stat(p).st_mtime >= cutoff]
+        else:
+            local_recent = local_videos
+        api_paths, api_err = fnos_discover(cfg, names, recent_days)
+        api_ok = api_paths is not None
+        if api_ok:
+            videos = sorted(set(local_recent) | set(api_paths))
+            log("检测新增：飞牛 API 入库记录 %d 个 + 本地目录（%s）%d 个，合并去重 %d 个视频" % (
+                len(api_paths), ("最近 %d 天" % recent_days) if recent_days else "全量",
+                len(local_recent), len(videos)))
+        else:
+            videos = local_recent
+            log("检测新增：飞牛 API 不可用（%s），回退本地目录扫描 %d 个视频%s" % (
+                api_err, len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
+        LAST_DISCOVER.update({"ts": time.time(), "mode": "fnos_api+local" if api_ok else "local",
+                              "api": api_ok, "api_files": len(api_paths or []), "queued": len(videos),
+                              "recent_days": recent_days})
     if limit:
         videos = videos[:limit]
     with TASK_LOCK:
@@ -2426,6 +2478,81 @@ def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs
     save_cache(cfg["cache_file"], cache)
     log("完成: %s" % stats)
     return stats
+
+
+def _video_snapshot(dirs):
+    """列出目录下所有视频文件的 (mtime, size)，用于实时监控比对新增/变化"""
+    snap = {}
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, _, names in os.walk(d):
+            for fn in names:
+                if os.path.splitext(fn)[1].lower() not in VIDEO_EXT:
+                    continue
+                p = os.path.join(root, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                snap[os.path.abspath(p)] = (round(st.st_mtime, 3), st.st_size)
+    return snap
+
+
+def watch_loop(cfg, cache):
+    """实时监控模式：每约 2 秒比对所选影视库目录，发现新视频或文件变化后等待写入稳定再自动下载；
+    服务暂停或切回定时模式时自动退出；切换所选影视库后重新建立基线。"""
+    poll = max(1.0, min(10.0, float(cfg.get("watch_poll_sec", 2.0) or 2.0)))
+    settle = max(2.0, min(60.0, float(cfg.get("watch_settle_sec", 4.0) or 4.0)))
+    last_dirs = None
+    snap = {}
+    pending = {}
+    WATCH_STATE.update({"active": True, "files": 0, "pending": 0, "dirs": 0, "last_event": ""})
+    log("实时监控模式已启动：每 %.1f 秒检查所选影视库的新增/变化文件" % poll)
+    try:
+        while cfg.get("service_enabled", True) and normalize_scan_mode(cfg.get("scan_mode")) == "realtime":
+            names, dirs = resolve_libs(cfg, None)
+            dirs = tuple(os.path.abspath(d) for d in dirs if os.path.isdir(d))
+            if dirs != last_dirs:
+                last_dirs = dirs
+                snap = _video_snapshot(dirs)
+                pending.clear()
+                WATCH_STATE.update({"files": len(snap), "pending": 0, "dirs": len(dirs)})
+                log("实时监控就绪：监听 %d 个影视库目录、%d 个视频文件（此后新增/变更会自动下载）" % (len(dirs), len(snap)))
+            cur = _video_snapshot(dirs)
+            now = time.time()
+            changed = 0
+            for p, sig in cur.items():
+                if snap.get(p) != sig:
+                    rec = pending.get(p)
+                    if not rec or rec.get("sig") != sig:
+                        pending[p] = {"sig": sig, "changed": now}
+                        changed += 1
+            for p in list(pending.keys()):
+                if p not in cur:
+                    pending.pop(p, None)
+            if changed:
+                WATCH_STATE["last_event"] = time.strftime("%H:%M:%S")
+            snap = cur
+            ready = [p for p, rec in pending.items() if now - rec["changed"] >= settle]
+            if ready:
+                for p in ready:
+                    pending.pop(p, None)
+                names2 = "、".join(os.path.basename(p) for p in ready[:3])
+                log("实时监控发现 %d 个新视频，开始下载弹幕：%s%s" % (
+                    len(ready), names2, " 等" if len(ready) > 3 else ""))
+                res = run_scan(cfg, cache, recent_days=None, explicit_files=ready)
+                if res is None:
+                    # 正有其他扫描在跑：放回待处理，稍后重试
+                    for p in ready:
+                        if p in cur:
+                            pending[p] = {"sig": cur[p], "changed": time.time() - settle}
+            WATCH_STATE["pending"] = len(pending)
+            WATCH_STATE["files"] = len(cur)
+            time.sleep(poll)
+    finally:
+        WATCH_STATE.update({"active": False, "pending": 0})
+        log("实时监控模式已停止")
 
 
 # ------------------------------------------------------------ Web UI ----
@@ -2482,6 +2609,9 @@ def make_handler(cfg, cache, state):
                     "completed": done_snap, "completed_total": done_total,
                     "done_groups": done_groups,
                     "workers": worker_limit(cfg),
+                    "scan_mode": normalize_scan_mode(cfg.get("scan_mode")),
+                    "scan_interval_min": scan_interval_min(cfg),
+                    "watch": dict(WATCH_STATE),
                     "discover": dict(LAST_DISCOVER),
                     "running": state["running"], "restyle_running": state["restyle_running"],
                     "service_enabled": cfg.get("service_enabled", True),
@@ -2679,6 +2809,17 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <span class="muted" style="margin:0">可选 1-10 或直接输入，保存后对正在进行的下载也立即生效</span>
 </div></div>
 
+<div class="card"><h2>本地扫盘设置（定时扫描 / 实时监控）</h2>
+<p class="muted">作用于「服务开启」状态：<b>定时扫描</b>按设定间隔自动扫描所选影视库的新视频（增量近 7 天）；<b>实时监控</b>会持续检查所选影视库目录，新文件写入完成后约 4 秒自动开始下载弹幕，适合追更。服务暂停时两者都不运行；切换实时监控时会先补扫一轮增量。</p>
+<div class="fields">
+<label>扫盘方式 <select id="scan_mode" onchange="scanModeUI()" style="padding:6px 8px;border:1px solid #d9e2ec;border-radius:8px;font-size:13px;background:#fff"><option value="interval">定时扫描</option><option value="realtime">实时监控</option></select></label>
+<label>定时间隔 <input type="number" id="scan_interval_min" min="1" max="10080" step="1" list="intervalOpts" style="width:96px"> 分钟</label>
+<datalist id="intervalOpts"><option value="15"></option><option value="30"></option><option value="60"></option><option value="180"></option><option value="360"></option><option value="720"></option><option value="1440"></option></datalist>
+<button onclick="saveScan()">保存扫盘设置</button><span id="scanMsg" class="feedback"></span>
+</div>
+<div class="muted" id="scanHint" style="line-height:1.7"></div>
+</div>
+
 <div class="card"><h2>③ 弹幕样式设置（显示区域 / 速度）</h2>
 <p class="muted">保存后对「新下载的弹幕」生效；点击「保存并应用到已有弹幕」可按新设置重排所选库中已生成的 ASS 文件，无需重新下载，<b>服务暂停时也可使用</b>（只改写本地 ASS 文件，不改动视频和外挂字幕）。显示区域决定弹幕铺满整屏、上半屏（半屏）还是上方三分之一屏，行数会按区域高度与字号自动适配；速度越大滚得越快。</p>
 <div class="fields">
@@ -2710,6 +2851,22 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 
 <script>
 let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set(), closedCats=new Set();
+function fmtInterval(m){m=+m||360;if(m>=1440&&m%1440===0)return (m/1440)+' 天';if(m%60===0)return (m/60)+' 小时';return m+' 分钟';}
+function scanModeUI(){
+  const m=document.getElementById('scan_mode').value;
+  const inp=document.getElementById('scan_interval_min');
+  inp.disabled=(m!=='interval');
+  document.getElementById('scanHint').textContent=(m==='realtime')
+    ?'实时监控：约每 2 秒检查所选影视库目录，新文件写入稳定约 4 秒后自动下载弹幕；切换到实时监控时会先补扫一轮增量。'
+    :'定时扫描：每隔上方设定的分钟数扫描一次所选影视库（增量近 7 天），例如 360 分钟 = 6 小时；服务暂停期间不计时。';
+}
+function saveScan(){
+  const m=document.getElementById('scan_mode').value;
+  const v=+document.getElementById('scan_interval_min').value;
+  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({scan_mode:m,scan_interval_min:v})})
+  .then(r=>r.json()).then(d=>{feedback(scanMsg,d.msg,d.ok);refresh();});
+}
 function chosen(){return Array.from(document.querySelectorAll('.lib input:checked')).map(x=>x.value);}
 function setServiceUI(on){
   if(serviceEnabled===on && document.getElementById('svcBadge').textContent===(on?'运行中':'已暂停'))return;
@@ -2745,6 +2902,7 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
     '<div class="stat-item"><span>下载状态</span><b>'+(d.running?'运行中':'空闲')+'</b></div>'+
     '<div class="stat-item"><span>重排状态</span><b>'+(d.restyle_running?'进行中':'空闲')+'</b></div>'+
     '<div class="stat-item"><span>新增检测</span><b>'+((d.discover&&d.discover.api)?('飞牛API + 本地'):'本地目录')+'</b></div>'+
+    '<div class="stat-item"><span>扫盘方式</span><b>'+(d.scan_mode==='realtime'?('实时监控'+(d.watch&&d.watch.active?'（监听'+d.watch.files+'个文件）':'')):('定时 · '+fmtInterval(d.scan_interval_min)))+'</b></div>'+
     '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
@@ -2754,6 +2912,9 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
     if(d.fnos){fnosBase.value=d.fnos.base||'';fnosUser.value=d.fnos.username||'';
       fnosPass.placeholder=d.fnos.has_password?'已保存，留空沿用':'飞牛密码';}
     workers.value=d.workers||3;
+    document.getElementById('scan_mode').value=d.scan_mode||'interval';
+    document.getElementById('scan_interval_min').value=d.scan_interval_min||360;
+    scanModeUI();
     lastSel=(d.selected_libs||[]).join('|');
     firstLoad=false;}else{
       let selKey=(d.selected_libs||[]).join('|');
@@ -3053,6 +3214,25 @@ refresh();setInterval(refresh,4000);
                         cfg["workers"] = w
                         wake_slots()
                         msg.append("并发下载数=%d" % w)
+                    if "scan_mode" in d:
+                        m = normalize_scan_mode(d.get("scan_mode"))
+                        old_m = normalize_scan_mode(cfg.get("scan_mode"))
+                        cfg["scan_mode"] = m
+                        cfg["service_enabled"] = cfg.get("service_enabled", True)
+                        msg.append("扫盘方式=%s%s" % (
+                            "实时监控" if m == "realtime" else "定时扫描",
+                            "（切换后自动补扫一轮并开始监听所选影视库）" if m == "realtime" and m != old_m else ""))
+                    if "scan_interval_min" in d:
+                        try:
+                            v = int(round(float(d["scan_interval_min"])))
+                        except (ValueError, TypeError):
+                            v = None
+                        if v is None:
+                            msg.append("定时间隔无效，保持 %s" % format_interval(scan_interval_min(cfg)))
+                        else:
+                            v = max(1, min(10080, v))
+                            cfg["scan_interval_min"] = v
+                            msg.append("定时间隔=%s" % format_interval(v))
                     if "ass" in d and isinstance(d["ass"], dict):
                         a = cfg.setdefault("ass", {})
                         for k in ("max_lines", "speed", "font_size", "opacity", "duration"):
@@ -3152,6 +3332,8 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(cfg["cache_file"])), exist_ok=True)
     cache = load_cache(cfg["cache_file"])
     META = {k[1:]: v for k, v in cache.items() if k.startswith("@")}
+    if init_scan_settings(cfg, args.interval if args.daemon else None):
+        save_config(CONFIG_PATH, cfg)
     restore_done(cache, cfg)
 
     if args.status:
@@ -3196,21 +3378,43 @@ def main():
 
     if args.scan or args.daemon:
         days = args.recent_days if args.recent_days is not None else (cfg.get("recent_days", 7) if args.daemon else None)
-        while True:
+        if not args.daemon:
             if cfg.get("service_enabled", True):
-                run_scan(cfg, cache, limit=args.limit if not args.daemon else None,
-                         force=args.force, recent_days=days, libs=args.lib)
+                run_scan(cfg, cache, limit=args.limit, force=args.force, recent_days=days, libs=args.lib)
             else:
-                log("服务已暂停，跳过本轮定时扫描")
-            if not args.daemon:
-                break
-            waited = 0
-            while waited < args.interval:
-                step = min(5, args.interval - waited)
-                time.sleep(step)
-                if cfg.get("service_enabled", True):
-                    waited += step
-            log("sleep %d 秒后继续增量扫描" % args.interval)
+                log("服务已暂停，跳过扫描")
+            return
+        last_scan = 0.0
+        last_mode = None
+        paused_logged = False
+        while True:
+            if not cfg.get("service_enabled", True):
+                if not paused_logged:
+                    log("服务已暂停，跳过定时/实时扫描（开启后恢复）")
+                    paused_logged = True
+                WATCH_STATE["active"] = False
+                last_scan = 0.0
+                last_mode = None
+                time.sleep(1.0)
+                continue
+            paused_logged = False
+            mode = normalize_scan_mode(cfg.get("scan_mode"))
+            if mode == "realtime":
+                if last_mode != "realtime":
+                    log("已切换为实时监控模式，先补扫一轮增量...")
+                    run_scan(cfg, cache, recent_days=days)
+                    last_scan = time.time()
+                last_mode = "realtime"
+                watch_loop(cfg, cache)      # 阻塞直到服务暂停或切回定时模式
+                continue
+            last_mode = "interval"
+            interval = scan_interval_min(cfg) * 60.0
+            now = time.time()
+            if last_scan == 0.0 or now - last_scan >= interval:
+                run_scan(cfg, cache, recent_days=days)
+                last_scan = time.time()
+            else:
+                time.sleep(1.0)
     elif args.web:
         log("仅 Web 模式运行，等待请求...")
         try:
