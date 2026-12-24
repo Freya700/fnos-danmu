@@ -27,12 +27,20 @@
 git clone https://github.com/Freya700/fnos-danmu.git
 cd fnos-danmu
 
-# 首次准备配置（配置文件会保存飞牛/弹弹play 凭证，不要提交到 git）
-mkdir -p config && cp config.json config/config.json
-
-# 按实际路径修改 docker-compose.yml 里的媒体目录挂载，然后启动
+# 按实际路径修改 docker-compose.yml 里的媒体目录挂载（左侧宿主机路径 : 右侧容器内路径）
+# 首次启动会自动生成 ./config/config.json（保存飞牛/弹弹play 凭证，权限 600，请勿提交到 git）
 docker compose up -d --build
+
+# 查看状态 / 日志
+docker compose ps
+docker compose logs -f --tail 100
 ```
+
+> **在别的设备上部署**：只需拷贝仓库目录（或 `git clone` + 本 `docker-compose.yml`），改好媒体目录挂载后执行 `docker compose up -d --build`，然后打开 `http://<设备IP>:8099`：
+> 1) ① 填入飞牛影视地址、账号密码并登录读取媒体库；
+> 2) 若这台设备上媒体实际路径与飞牛上的不一致，在 ② 每个影视库下方点「选择目录」选中本机实际文件夹（自定义目录保存在 `lib_override`，同步影视库不会覆盖）；
+> 3) 按需在「本地扫盘设置」选择定时扫描间隔或实时监控。
+> 媒体挂载必须**可写**（弹幕 `*_danmu].ass` 要写到视频同目录）；修改 compose 后重新 `docker compose up -d` 即可，配置和缓存都在 `./config` 里不会丢。
 
 ### 方式二：docker run
 

@@ -275,6 +275,9 @@ def load_config(path):
 
 
 def save_config(path, cfg):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -3617,8 +3620,9 @@ refresh();setInterval(refresh,4000);
 
 # ---------------------------------------------------------------- CLI ----
 
-_DEFAULT = "/config/config.json" if os.path.isdir("/config") else os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-CONFIG_PATH = _DEFAULT if os.path.isfile(_DEFAULT) else os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+_APP_DIR = os.path.dirname(os.path.abspath(__file__))
+_DEFAULT = "/config/config.json" if os.path.isdir("/config") else os.path.join(_APP_DIR, "config.json")
+CONFIG_PATH = _DEFAULT
 
 
 def main():
@@ -3644,7 +3648,14 @@ def main():
     args = ap.parse_args()
 
     CONFIG_PATH = os.path.abspath(args.config)
-    cfg = load_config(CONFIG_PATH)
+    fresh_cfg = not os.path.isfile(CONFIG_PATH)
+    if fresh_cfg:
+        # 首次部署（如新设备的 docker compose）：自动从镜像内置模板创建可持久化的配置文件
+        tpl = os.path.join(_APP_DIR, "config.json")
+        cfg = load_config(tpl) if os.path.isfile(tpl) and os.path.abspath(tpl) != CONFIG_PATH else {}
+        log("未找到配置文件，已从模板初始化：%s" % CONFIG_PATH)
+    else:
+        cfg = load_config(CONFIG_PATH)
     ass_d = cfg.setdefault("ass", {})
     ass_d["area"] = normalize_area(ass_d.get("area", "full"))
     try:
@@ -3659,7 +3670,7 @@ def main():
     META = {k[1:]: v for k, v in cache.items() if k.startswith("@")}
     ch1 = init_scan_settings(cfg, args.interval if args.daemon else None)
     ch2 = init_lib_fields(cfg)
-    if ch1 or ch2:
+    if ch1 or ch2 or fresh_cfg:
         save_config(CONFIG_PATH, cfg)
     restore_done(cache, cfg)
 
