@@ -32,7 +32,7 @@ import time
 import urllib.parse
 import uuid
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 
 VIDEO_EXT = {".mkv", ".mp4", ".ts", ".avi", ".mov", ".flv", ".wmv", ".webm", ".m4v", ".rmvb", ".iso"}
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -48,7 +48,27 @@ LAST_DISCOVER = {"ts": 0.0, "mode": "local", "api": False, "api_files": 0, "queu
 TASK_LOCK = threading.Lock()
 CACHE_LOCK = threading.RLock()   # 保护 cache / META，避免多线程下载时 "dictionary changed size during iteration"
 TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
-TASK_DONE = deque(maxlen=1000)  # 最近完成的视频任务
+TASK_DONE = OrderedDict()      # 已完成记录：文件绝对路径 -> 记录（按文件去重，重新扫描只刷新不新增）
+TASK_DONE_MAX = 8000           # 最多保留的不同视频数（覆盖整个媒体库）
+
+
+def record_done(key, rec, keep_ok=False):
+    """写入一条已完成记录（去重）。keep_ok=True 时若已有「新弹幕」记录则只刷新时间，避免被重新识别成「已有」"""
+    with TASK_LOCK:
+        prev = TASK_DONE.get(key)
+        if keep_ok and prev and prev.get("status") == "ok":
+            prev["ts"] = rec.get("ts", prev.get("ts", ""))
+            TASK_DONE.move_to_end(key)
+            return
+        TASK_DONE.pop(key, None)
+        TASK_DONE[key] = rec
+        while len(TASK_DONE) > TASK_DONE_MAX:
+            TASK_DONE.popitem(last=False)
+
+
+def done_list():
+    with TASK_LOCK:
+        return list(TASK_DONE.values())
 META = {}
 META_TTL = 21600
 MAX_WORKERS = 10               # 并发下载数上限（1-10）
@@ -2088,8 +2108,11 @@ def process_video(path, cfg, cache, force=False):
         # 复用已存在的弹幕文件（含 Emby 弹幕插件此前生成的），绝不覆盖外挂字幕
         with open(ass_path, encoding="utf-8-sig", errors="ignore") as f:
             cnt = sum(1 for line in f if line.startswith("Dialogue: "))
+        prev_src = ""
+        if old and old.get("ass") == ass_path and old.get("source") and old.get("source") != "existing":
+            prev_src = old.get("source")
         with CACHE_LOCK:
-            cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": "existing",
+            cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": prev_src or "existing",
                           "count": cnt, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
         return "exists", cnt
     if not force and old and old.get("mtime") == st.st_mtime and old.get("size") == st.st_size:
@@ -2183,7 +2206,7 @@ def restore_done(cache, cfg):
             continue
         name = os.path.basename(k)
         series, ep_label, _ = split_episode(name)
-        rows.append((ts, {
+        rows.append((ts, os.path.abspath(k), {
             "name": name, "lib": lib_name_for(k, cfg), "series": series, "ep": ep_label,
             "status": status, "count": count, "source": src,
             "ts": time.strftime("%H:%M:%S", time.localtime(ts)),
@@ -2191,8 +2214,8 @@ def restore_done(cache, cfg):
     rows.sort(key=lambda x: x[0])
     with TASK_LOCK:
         TASK_DONE.clear()
-        for _, r in rows[-TASK_DONE.maxlen:]:
-            TASK_DONE.append(r)
+    for _, path, rec in rows:
+        record_done(path, rec)
 
 
 def process_tracked(path, cfg, cache, force):
@@ -2215,12 +2238,13 @@ def process_tracked(path, cfg, cache, force):
         series, ep_label, _ = split_episode(name)
         with TASK_LOCK:
             TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["file"] != path]
-            TASK_DONE.append({
+        if status != "skip":
+            record_done(os.path.abspath(path), {
                 "name": name, "lib": lib_name_for(path, cfg),
                 "series": series, "ep": ep_label,
                 "status": status, "count": count, "source": src,
                 "ts": time.strftime("%H:%M:%S"),
-            })
+            }, keep_ok=(status == "exists"))
         return status, count
     finally:
         release_slot()
@@ -2334,7 +2358,7 @@ def make_handler(cfg, cache, state):
                 with TASK_LOCK:
                     queue_snap = [dict(t) for t in TASK_QUEUE[:60]]
                     queue_total = len(TASK_QUEUE)
-                    done_all = list(TASK_DONE)
+                done_all = done_list()
                 done_snap = done_all[-60:][::-1]
                 done_total = len(done_all)
                 done_groups = group_done(done_all)
