@@ -2232,8 +2232,83 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .eprow .st{flex-shrink:0;margin-right:0}
 .epname{font-weight:600;color:#374151;white-space:nowrap}
 .epmeta{color:#6b7280;font-size:11px;flex-shrink:0}
+/* ---------- UI v2 ---------- */
+body{max-width:1280px;margin:0 auto;padding:28px 24px 48px;font-size:13.5px;line-height:1.5;color:#1e293b;background:radial-gradient(1100px 460px at 8% -12%,#dbeafe 0,transparent 60%),radial-gradient(900px 420px at 100% -4%,#e6e2ff 0,transparent 55%),#f3f6fb}
+.hero{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 16px}
+h1{font-size:24px;font-weight:800;letter-spacing:-.3px;margin:0 0 5px;color:#0f172a}
+.hero .sub{font-size:13px;color:#64748b;margin:0}
+.hero .tag{background:#e0ecff;color:#1d4ed8;font-size:12px;padding:6px 13px;border-radius:99px;margin:0;font-weight:600}
+.card{background:#fff;border:1px solid #e6ecf3;border-radius:16px;padding:18px 20px;margin:16px 0;box-shadow:0 1px 2px rgba(15,23,42,.04),0 10px 28px -22px rgba(15,23,42,.25)}
+.card h2{font-size:15.5px;font-weight:700;color:#0f172a;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+.card h2::after{content:"";flex:1;height:1px;background:linear-gradient(90deg,#e8eef6,transparent);margin-left:4px}
+.muted{color:#64748b;font-size:12.5px;margin:0 0 12px;line-height:1.6}
+button{padding:9px 16px;border:0;border-radius:9px;background:linear-gradient(135deg,#3b82f6,#2563eb);color:#fff;font-size:13px;font-weight:600;cursor:pointer;margin:4px 8px 4px 0;box-shadow:0 2px 6px rgba(37,99,235,.28);transition:transform .12s,box-shadow .12s,filter .12s,background .12s}
+button:hover{filter:brightness(1.05);box-shadow:0 4px 12px rgba(37,99,235,.32);transform:translateY(-1px)}
+button:active{transform:translateY(0)}
+button.secondary{background:#fff;color:#334155;border:1px solid #d9e2ec;box-shadow:0 1px 2px rgba(15,23,42,.05)}
+button.secondary:hover{background:#f1f5f9;border-color:#c4d1e0;filter:none;box-shadow:0 2px 6px rgba(15,23,42,.08)}
+button.warn{background:linear-gradient(135deg,#f59e0b,#ea580c);box-shadow:0 2px 6px rgba(234,88,12,.28)}
+button.warn:hover{box-shadow:0 4px 12px rgba(234,88,12,.32)}
+button:disabled{opacity:.45;cursor:not-allowed;transform:none;box-shadow:none;filter:none}
+input,select{padding:8px 10px;border:1px solid #d9e2ec;border-radius:8px;font-size:13px;background:#fff;color:#1e293b;margin-right:6px;font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(59,130,246,.16)}
+input[type=number]{width:88px}
+input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertical-align:-2px}
+.servicebar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;border-radius:14px;padding:14px 18px;background:linear-gradient(120deg,#fff 55%,#eff6ff)}
+.servicebar b{font-size:14px;color:#0f172a}
+.badge{padding:4px 11px;border-radius:99px;font-size:12px;font-weight:700;display:inline-flex;align-items:center;gap:6px}
+.badge::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.badge.on{background:#dcfce7;color:#15803d}.badge.off{background:#fee2e2;color:#b91c1c}
+#svcBtn{margin-left:auto}
+#stat{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;padding:14px 16px;margin-top:0}
+.stat-item{background:linear-gradient(180deg,#fbfdff,#f4f8fc);border:1px solid #e8eef5;border-radius:12px;padding:10px 13px;display:flex;flex-direction:column;gap:3px;min-width:0}
+.stat-item span{font-size:11.5px;color:#64748b;letter-spacing:.2px}
+#stat .stat-item b{font-size:18px;font-weight:800;color:#1d4ed8;line-height:1.25}
+#stat .stat-item.wide b{font-size:12px;font-weight:600;color:#334155;line-height:1.5;word-break:break-word}
+.libs{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-bottom:14px}
+.lib{border:1px solid #e6ecf3;border-radius:11px;padding:11px 13px;background:#fff;font-size:13px;user-select:none;transition:border-color .15s,background .15s,box-shadow .15s}
+.lib:hover{border-color:#93c5fd;background:#f8fbff}
+.lib:has(input:checked){border-color:#60a5fa;background:#eff6ff;box-shadow:0 0 0 3px rgba(96,165,250,.14)}
+.lib .meta{color:#64748b;font-size:11px}
+.lib input{margin:0;flex-shrink:0}
+.fields{gap:12px 20px;margin-bottom:12px}
+.fields label{font-size:13px;color:#334155;font-weight:500;gap:8px}
+.onerow{gap:8px 10px;flex-wrap:wrap}
+.onerow .feedback{flex:1 1 180px}
+.feedback{font-size:12.5px;margin-left:6px;font-weight:500}
+#msg{font-size:12.5px;color:#059669}
+.tag{font-size:11px;font-weight:700;background:#e0ecff;color:#1d4ed8;padding:2px 8px;border-radius:99px;margin-left:4px}
+.tasks-card{padding-bottom:20px}
+.lists{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:18px}
+.listcol-title{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#0f172a;margin:0 0 9px;padding-left:2px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
+.dot.blue{background:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.18)}
+.dot.green{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.18)}
+.listbox{height:clamp(440px,58vh,720px);overflow:auto;border:1px solid #e3eaf2;border-radius:12px;padding:10px;background:#f7f9fc;font-size:12.5px;scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
+.listbox::-webkit-scrollbar{width:8px;height:8px}
+.listbox::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:99px;border:2px solid #f7f9fc}
+.listbox::-webkit-scrollbar-thumb:hover{background:#94a3b8}
+.listbox::-webkit-scrollbar-track{background:transparent}
+.taskrow{padding:8px 10px;margin-bottom:6px;background:#fff;border:1px solid #e9eef5;border-radius:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12.5px;box-shadow:0 1px 1px rgba(15,23,42,.03)}
+.grp{border:1px solid #e6ecf3;border-radius:11px;margin-bottom:7px;background:#fff;overflow:hidden;box-shadow:0 1px 1px rgba(15,23,42,.03);transition:border-color .15s,box-shadow .15s}
+.grp:hover{border-color:#c7d8ec;box-shadow:0 3px 10px -6px rgba(15,23,42,.18)}
+.grphead{padding:10px 12px;gap:8px;font-size:12.5px}
+.grphead:hover{background:#f5f9ff}
+.grp.open{border-color:#bfdbfe}
+.grp.open .grphead{background:#f0f7ff}
+.caret{width:12px;font-size:9px;color:#64748b;text-align:center}
+.grpname{font-weight:700;color:#1e293b}
+.grpmeta{color:#64748b;font-size:11.5px;font-variant-numeric:tabular-nums}
+.eps{padding:6px 8px 7px 24px;background:#f8fbff;border-top:1px solid #e8f0fa}
+.eprow{padding:6px 9px;margin:4px 0;border-radius:8px;background:#fff;border:1px solid #edf2f8;font-size:12.5px;transition:background .12s,border-color .12s}
+.eprow:hover{background:#f5f9ff;border-color:#dbe8f7}
+.epname{font-weight:700;color:#334155}
+.epmeta{font-size:11.5px;color:#64748b;font-variant-numeric:tabular-nums}
+.st{font-size:11px;padding:2px 9px;border-radius:99px;font-weight:700;white-space:nowrap}
+.empty{color:#94a3b8;text-align:center;padding:44px 0;font-size:13px}
+@media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}}
 </style></head><body>
-<h1>飞牛影视弹幕下载器 <span class="tag">按库下载 · 自定义样式</span></h1>
+<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><span class="tag">fnOS · Emby · PotPlayer</span></div>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
 <span class="muted">暂停后停止定时与手动弹幕下载，Web 管理页仍可访问</span>
 <button id="svcBtn" class="secondary" onclick="toggleService()">暂停服务</button></div>
@@ -2286,13 +2361,12 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 <div class="onerow"><input id="appid" placeholder="AppId（数字编号）"><input id="appsecret" placeholder="AppSecret（长密钥）">
 <button onclick="saveCfg()">验证并保存</button><span id="cfgMsg" class="feedback"></span></div></div>
 
-<div class="card"><h2>任务队列与已完成</h2>
+<div class="card tasks-card"><h2>任务队列与已完成</h2>
 <div class="lists">
-<div><b>待处理队列 <span id="qCount" class="tag">0</span></b><div id="queueList" class="listbox"></div></div>
-<div><b>已完成 <span id="dCount" class="tag">0</span></b><div id="doneList" class="listbox"></div></div>
+<div><div class="listcol-title"><span class="dot blue"></span>待处理队列 <span id="qCount" class="tag">0</span></div><div id="queueList" class="listbox"></div></div>
+<div><div class="listcol-title"><span class="dot green"></span>已完成（点击剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
 </div></div>
 
-<div class="card"><h2>运行日志</h2><pre id="logs"></pre></div>
 <script>
 let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set();
 function chosen(){return Array.from(document.querySelectorAll('.lib input:checked')).map(x=>x.value);}
@@ -2325,11 +2399,11 @@ function renderLibs(list, sel){
 function selectAll(on){document.querySelectorAll('.lib input').forEach(x=>x.checked=on);}
 function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
   setServiceUI(d.service_enabled!==false);
-  stat.innerHTML='<span>已生成 ASS：<b>'+d.ass_files+'</b></span><span>弹幕总数：<b>'+d.comments+'</b></span>'+
-    '<span>下载状态：<b>'+(d.running?'运行中':'空闲')+'</b></span>'+
-    '<span>重排状态：<b>'+(d.restyle_running?'进行中':'空闲')+'</b></span>'+
-    '<span>弹幕源：'+d.sources.join(' / ')+'</span>';
-  logs.textContent=d.logs.slice().reverse().join('\n');
+  stat.innerHTML='<div class="stat-item"><span>已生成 ASS</span><b>'+d.ass_files+'</b></div>'+
+    '<div class="stat-item"><span>弹幕总数</span><b>'+d.comments+'</b></div>'+
+    '<div class="stat-item"><span>下载状态</span><b>'+(d.running?'运行中':'空闲')+'</b></div>'+
+    '<div class="stat-item"><span>重排状态</span><b>'+(d.restyle_running?'进行中':'空闲')+'</b></div>'+
+    '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
     if(d.ass)area.value=d.ass.area||'full';
