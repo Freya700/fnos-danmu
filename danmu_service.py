@@ -3028,12 +3028,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <button class="warn" onclick="saveStyle(true)">保存并应用到已有弹幕</button>
 </div>
 
-<div class="card"><h2>④ 手动下载单个片名</h2>
-<p class="muted">按片名与集数直接下载 ASS 弹幕文件到配置目录</p>
-<input id="title" placeholder="片名，如 武林外传"><input id="ep" placeholder="集数（电影留空）" style="width:130px">
-<button class="dl-btn" onclick="one()">下载弹幕</button></div>
-
-<div class="card"><h2>⑤ 弹弹play 开放平台凭证（可选，填后匹配最准）</h2>
+<div class="card"><h2>④ 弹弹play 开放平台凭证（可选，填后匹配最准）</h2>
 <p class="muted">需在 <a class="link" href="https://dev.dandanplay.com" target="_blank" rel="noopener">dev.dandanplay.com</a> 注册开发者 → 创建应用审核通过后获得 <b>AppId（数字）和 AppSecret（长密钥）</b>，<b>不是弹弹play 网站账号密码，也不是飞牛账号密码</b>。不填也能用爱奇艺 / B站源下载弹幕。</p>
 <div class="onerow"><input id="appid" placeholder="AppId（数字编号）"><input id="appsecret" placeholder="AppSecret（长密钥）">
 <button onclick="saveCfg()">验证并保存</button><span id="cfgMsg" class="feedback"></span></div></div>
@@ -3306,9 +3301,6 @@ function saveStyle(restyle){let libs=chosen();
   fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({selected_libs:libs,ass:styleBody(),restyle:!!restyle})})
   .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();});}
-function one(){if(!serviceEnabled){msg.textContent='服务已暂停，请先开启服务';return;}
-  let t=title.value.trim();if(!t)return;fetch('/api/fetch',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({title:t,ep:ep.value.trim()})}).then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});}
 function saveCfg(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({app_id:appid.value.trim(),app_secret:appsecret.value.trim()})})
   .then(r=>r.json()).then(d=>{feedback(cfgMsg,d.msg,d.ok);appid.value=appid.value.trim();refresh();});}
@@ -3439,7 +3431,7 @@ refresh();setInterval(refresh,4000);
                     stat_cache["ts"] = 0.0
                 self._send(json.dumps(res, ensure_ascii=False), "application/json; charset=utf-8")
                 return
-            if not cfg.get("service_enabled", True) and self.path in ("/api/scan", "/api/fetch"):
+            if not cfg.get("service_enabled", True) and self.path == "/api/scan":
                 self._send("服务已暂停，请先在顶部开启服务", "text/plain; charset=utf-8")
                 return
             if self.path == "/api/scan":
@@ -3484,31 +3476,6 @@ refresh();setInterval(refresh,4000);
                         state["restyle_running"] = False
                 threading.Thread(target=bg, daemon=True).start()
                 self._send("已开始重排（%s）" % "、".join(names), "text/plain; charset=utf-8")
-                return
-            if self.path == "/api/fetch":
-                try:
-                    d = json.loads(body)
-                    meta = {"title": d.get("title", ""), "episode": int(d["ep"]) if str(d.get("ep", "")).isdigit() else None,
-                            "season": 1, "year": None, "is_movie": not str(d.get("ep", "")).isdigit()}
-                    comments, src = [], ""
-                    for name in cfg.get("sources", []):
-                        fn = FETCHERS.get(name)
-                        if not fn:
-                            continue
-                        comments, src = fn(meta, cfg)
-                        if len(comments) >= cfg.get("min_comments", 10):
-                            break
-                    if not comments:
-                        self._send("未找到弹幕", "text/plain; charset=utf-8")
-                        return
-                    content, cnt = build_ass(comments, cfg)
-                    out = os.path.join(os.path.dirname(cfg["cache_file"]), "download_" + re.sub(r"[^\w\u4e00-\u9fff]+", "_", meta["title"]) + ".ass")
-                    with open(out, "w", encoding="utf-8-sig") as f:
-                        f.write(content)
-                    log("手动下载 %s -> %s (%d 条)" % (meta["title"], out, cnt))
-                    self._send("生成 %d 条弹幕：%s" % (cnt, out), "text/plain; charset=utf-8")
-                except Exception as e:
-                    self._send("错误: %s" % e, "text/plain; charset=utf-8")
                 return
             if self.path == "/api/config":
                 try:
