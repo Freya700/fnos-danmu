@@ -136,6 +136,18 @@ def format_interval(mins):
     return "%d 分钟" % mins
 
 
+def init_lib_fields(cfg):
+    """初始化影视库目录字段：lib_fnos=飞牛原始目录，lib_override=各设备自定义本地目录覆盖"""
+    changed = False
+    if not isinstance(cfg.get("lib_fnos"), dict):
+        cfg["lib_fnos"] = dict(cfg.get("libraries") or {})
+        changed = True
+    if not isinstance(cfg.get("lib_override"), dict):
+        cfg["lib_override"] = {}
+        changed = True
+    return changed
+
+
 def init_scan_settings(cfg, cli_interval=None):
     """确保配置里存在扫盘模式与间隔（默认定时每 6 小时；旧配置自动补全）"""
     changed = False
@@ -470,7 +482,8 @@ def _parse_fnos_libs(libs):
 
 
 def sync_fnos_libraries(cfg, force=False, reason="auto"):
-    """同步飞牛影视库列表到本地配置：新增库自动加入并勾选，已移除的库从映射去掉，保留已有勾选状态。
+    """同步飞牛影视库列表到本地配置：新增库自动加入并勾选、已移除的库去掉、目录变更更新；
+    每个库若设置了自定义本地目录（lib_override）则保留自定义路径，不被飞牛目录覆盖。
     默认 30 秒内只同步一次；force=True 用于手动点「同步飞牛影视库」。"""
     fn = cfg.get("fnos") or {}
     if not (fn.get("base") and fn.get("username") and (fn.get("password") or fn.get("token"))):
@@ -486,21 +499,27 @@ def sync_fnos_libraries(cfg, force=False, reason="auto"):
         mapping = _parse_fnos_libs(j.get("data"))
         if not mapping:
             return {"ok": False, "msg": "飞牛返回的影视库列表为空（可能接口暂不可用）"}
-        old = dict(cfg.get("libraries") or {})
+        old_libs = dict(cfg.get("libraries") or {})
+        fnos_old = cfg.get("lib_fnos") if isinstance(cfg.get("lib_fnos"), dict) else dict(old_libs)
+        ov_old = cfg.get("lib_override") if isinstance(cfg.get("lib_override"), dict) else {}
         old_sel = list(cfg.get("selected_libs") or [])
-        added = [n for n in mapping if n not in old]
-        removed = [n for n in old if n not in mapping]
-        changed = [n for n in mapping if n in old and old[n] != mapping[n]]
-        order = [n for n in old if n in mapping] + added
-        new_map = {n: mapping[n] for n in order}
+        added = [n for n in mapping if n not in old_libs]
+        removed = [n for n in old_libs if n not in mapping]
+        changed = [n for n in mapping if n in fnos_old and fnos_old[n] != mapping[n]]
+        order = [n for n in old_libs if n in mapping] + added
+        new_fnos = {n: mapping[n] for n in order}
+        new_eff = {n: (ov_old.get(n) or mapping[n]) for n in order}
+        new_ov = {n: v for n, v in ov_old.items() if n in new_fnos and v and v != new_fnos.get(n)}
         sel = [n for n in old_sel if n in mapping]
         for n in added:
             if n not in sel:
                 sel.append(n)
         if not sel:
             sel = list(order)
-        libs_changed = (new_map != old) or (sel != old_sel)
-        cfg["libraries"] = new_map
+        libs_changed = (new_eff != old_libs) or (new_fnos != fnos_old) or (sel != old_sel)
+        cfg["libraries"] = new_eff
+        cfg["lib_fnos"] = new_fnos
+        cfg["lib_override"] = new_ov
         cfg["selected_libs"] = sel
         LAST_LIB_SYNC.update({"ts": time.time(), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                               "added": added, "removed": removed, "changed": changed})
@@ -510,8 +529,8 @@ def sync_fnos_libraries(cfg, force=False, reason="auto"):
                 len(mapping),
                 ("，新增：%s" % "、".join(added)) if added else "",
                 ("，移除：%s" % "、".join(removed)) if removed else "",
-                ("，目录变更：%s" % "、".join(changed)) if changed else "",
-                ("，勾选：%s" % "、".join(sel)) if sel != old_sel else ""))
+                ("，飞牛目录变更：%s" % "、".join(changed)) if changed else "",
+                ("，本地自定义目录：%s" % "、".join(sorted(new_ov.keys()))) if new_ov else ""))
         else:
             log("同步飞牛影视库：共 %d 个，无变化" % len(mapping))
         msg = "已同步飞牛影视库：共 %d 个库" % len(mapping)
@@ -519,9 +538,7 @@ def sync_fnos_libraries(cfg, force=False, reason="auto"):
             msg += "，新增 %s（已自动勾选）" % "、".join(added)
         if removed:
             msg += "，移除 %s" % "、".join(removed)
-        if changed and not (added or removed):
-            msg += "，目录变更 %s" % "、".join(changed)
-        if not (added or removed or changed):
+        if not (added or removed):
             msg += "（无变化）"
         return {"ok": True, "msg": msg, "added": added, "removed": removed,
                 "changed": changed, "libraries": order, "selected_libs": sel}
@@ -2667,7 +2684,9 @@ def make_handler(cfg, cache, state):
                             videos += 1
                         elif fn.endswith("_danmu].ass"):
                             ass += 1
-            out.append({"name": name, "dir": d, "videos": videos, "ass": ass})
+            out.append({"name": name, "dir": d, "videos": videos, "ass": ass,
+                        "fnos_dir": (cfg.get("lib_fnos") or {}).get(name, ""),
+                        "custom": bool((cfg.get("lib_override") or {}).get(name))})
         stat_cache["data"] = out
         stat_cache["ts"] = now
         return out
@@ -2685,6 +2704,48 @@ def make_handler(cfg, cache, state):
             self.wfile.write(data)
 
         def do_GET(self):
+            if self.path.startswith("/api/fs_list"):
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                raw = (q.get("path") or [""])[0].strip()
+                if not raw:
+                    cand = [d for d in (cfg.get("libraries") or {}).values() if d and os.path.isdir(d)]
+                    raw = cand[0] if cand else "/"
+                target = os.path.normpath(raw) if raw.startswith("/") else "/"
+                if not os.path.isdir(target):
+                    self._send(json.dumps({"ok": False, "msg": "目录不存在：%s" % raw, "path": raw},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                shortcuts = []
+                for sp in ["/", "/vol1", "/vol2", "/media", "/mnt", "/data", "/config",
+                           os.path.dirname(target)]:
+                    sp = os.path.normpath(sp)
+                    if sp not in shortcuts and os.path.isdir(sp):
+                        shortcuts.append(sp)
+                dirs, total = [], 0
+                try:
+                    with os.scandir(target) as it:
+                        for e in it:
+                            try:
+                                if e.name.startswith(".") or not e.is_dir():
+                                    continue
+                            except OSError:
+                                continue
+                            total += 1
+                            if len(dirs) < 400:
+                                dirs.append({"name": e.name, "path": os.path.join(target, e.name)})
+                except Exception as ex:
+                    self._send(json.dumps({"ok": False, "msg": "无法读取目录：%s" % ex, "path": target},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                dirs.sort(key=lambda x: x["name"].lower())
+                parent = os.path.dirname(target.rstrip("/")) or "/"
+                if target == "/":
+                    parent = "/"
+                self._send(json.dumps({"ok": True, "path": target, "parent": parent, "dirs": dirs,
+                                       "total": total, "shortcuts": shortcuts,
+                                       "writable": os.access(target, os.W_OK)}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+                return
             if self.path.startswith("/api/status"):
                 with CACHE_LOCK:
                     items = [v for k, v in cache.items() if not k.startswith("@") and isinstance(v, dict)]
@@ -2867,7 +2928,48 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .catmeta{margin-left:auto;font-size:11.5px;font-weight:500;color:#5b7bb5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cat.collapsed .catbody{display:none}
 .catbody{margin:7px 0 0 9px;padding-left:9px;border-left:2px solid #dbe7fb}
-@media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}}
+.libs{grid-template-columns:repeat(auto-fill,minmax(380px,1fr))}
+.lib{display:flex;flex-direction:column;align-items:stretch;gap:8px;cursor:default;user-select:none}
+.libtop{display:flex;align-items:center;gap:8px;cursor:pointer;width:100%}
+.libtop .meta{margin-left:auto;white-space:nowrap}
+.libname{font-weight:700;color:#0f172a}
+.libtag{display:none;font-size:10.5px;font-weight:700;color:#b45309;background:#fef3c7;border:1px solid #fde68a;border-radius:99px;padding:1px 7px;white-space:nowrap}
+.lib.custom{border-color:#f59e0b;background:#fffbeb;box-shadow:none}
+.lib.custom:has(input:checked){border-color:#f59e0b;background:#fff7e6;box-shadow:0 0 0 3px rgba(245,158,11,.14)}
+.lib.custom .libtag{display:inline-block}
+.libdir{display:flex;align-items:center;gap:6px;width:100%}
+.libdir .dirinp{flex:1 1 160px;min-width:120px;margin:0;padding:5px 8px;font-size:12px;font-family:Consolas,"Courier New",monospace;background:#f8fafc;border-radius:7px}
+.libdir .mini,.modal .mini{padding:5px 9px;font-size:11.5px;border-radius:7px;margin:0;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;cursor:pointer;white-space:nowrap;font-weight:600;font-family:inherit}
+.libdir .mini:hover,.modal .mini:hover{background:#dbeafe}
+.libdir .mini.ghost{border-color:#e2e8f0;background:#f8fafc;color:#64748b}
+.libdir .mini.ghost:hover{background:#eef2f7;color:#334155}
+.modal-mask{position:fixed;inset:0;background:rgba(15,23,42,.46);display:none;align-items:center;justify-content:center;z-index:99;padding:16px;backdrop-filter:blur(2px)}
+.modal-mask.show{display:flex}
+.modal{background:#fff;border-radius:16px;box-shadow:0 24px 70px rgba(15,23,42,.32);width:min(680px,100%);max-height:88vh;display:flex;flex-direction:column;gap:9px;padding:16px 18px}
+.modal-head{display:flex;align-items:center;gap:8px;font-size:15px}
+.modal-head b{color:#0f172a}
+.modal-x{margin-left:auto;padding:5px 12px;font-size:12px;border-radius:8px;border:1px solid #e2e8f0;background:#f8fafc;color:#475569;cursor:pointer;font-family:inherit}
+.modal-x:hover{background:#eef2f7}
+.dirbar{display:flex;gap:6px;align-items:center}
+.dirbar input{flex:1;min-width:0;margin:0;padding:6px 9px;font-size:12.5px;font-family:Consolas,"Courier New",monospace}
+.dirquick{display:flex;gap:6px;flex-wrap:wrap}
+.dirquick button{font-size:11.5px;padding:3px 9px;border-radius:99px;border:1px solid #dbe7fb;background:#f4f8ff;color:#1d4ed8;cursor:pointer;font-family:inherit}
+.dirquick button:hover{background:#e0edff}
+.dirlist{border:1px solid #e2e8f0;border-radius:10px;overflow:auto;height:min(40vh,320px);background:#fcfdff}
+.dirrow{display:flex;align-items:center;gap:9px;padding:7px 10px;border-bottom:1px solid #f1f5f9;font-size:13px}
+.dirrow:last-child{border-bottom:0}
+.dirrow:hover{background:#f1f7ff}
+.dirrow .ico{width:15px;height:12px;border-radius:3px;background:linear-gradient(180deg,#fcd34d,#f59e0b);flex-shrink:0;position:relative;margin-top:2px}
+.dirrow .ico::before{content:"";position:absolute;top:-3px;left:0;width:8px;height:3px;border-radius:3px 3px 0 0;background:#f59e0b}
+.dirrow .dname{flex:1;min-width:0;cursor:pointer;color:#1e293b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dirrow .dname:hover{color:#1d4ed8;text-decoration:underline}
+.dirrow .duse{font-size:11.5px;padding:3px 9px;border-radius:7px;border:1px solid #bfdbfe;background:#eff6ff;color:#1d4ed8;cursor:pointer;font-family:inherit;white-space:nowrap}
+.dirrow .duse:hover{background:#dbeafe}
+.modalfoot{display:flex;align-items:center;gap:8px}
+.dircur{flex:1;min-width:0;font-size:12px;color:#475569;font-family:Consolas,"Courier New",monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.modal .primary{padding:7px 14px;border-radius:9px;border:0;background:linear-gradient(135deg,#2563eb,#3b82f6);color:#fff;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit}
+.modal .primary:hover{filter:brightness(1.05)}
+@media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}.libs{grid-template-columns:1fr}}
 </style></head><body>
 <div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><span class="tag">fnOS · Emby · PotPlayer</span></div>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
@@ -2884,7 +2986,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <div id="apiMsg" class="feedback" style="display:block;margin:8px 0 0"></div></div>
 
 <div class="card"><h2>② 选择影视库并下载弹幕</h2>
-<p class="muted">勾选要处理的影视库，未勾选的库不会被扫描；下载时会复用已存在的弹幕文件，不覆盖外挂字幕。</p>
+<p class="muted">勾选要处理的影视库，未勾选的库不会被扫描；下载时会复用已存在的弹幕文件，不覆盖外挂字幕。每个影视库下方可单独「选择目录」指定本机/容器内的本地文件夹（方便在不同设备上挂载路径不同时使用），留空或点「用飞牛目录」则使用飞牛同步的原始目录。</p>
 <div class="libs" id="libs"></div>
 <div>
 <button class="dl-btn" onclick="start(false)">下载所选库（增量·近7天）</button>
@@ -2942,6 +3044,17 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <div><div class="listcol-title"><span class="dot green"></span>已完成（按影视库分组 · 点剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
 </div></div>
 
+<div id="dirModal" class="modal-mask">
+  <div class="modal">
+    <div class="modal-head"><b>选择本地文件夹</b><span id="dirModalLib" class="tag"></span><button type="button" class="modal-x" onclick="closeDirPicker()">关闭</button></div>
+    <div class="muted" style="margin:0">正在浏览弹幕服务所在设备（容器内）的文件系统，请选择已挂载的影视库本地目录；不同设备挂载路径不同时可在此单独指定。</div>
+    <div class="dirbar"><button type="button" class="mini" id="dirUpBtn">↑ 上一级</button><input id="dirPath" placeholder="/vol2/1000/media/animation"><button type="button" class="mini" id="dirGoBtn">进入</button></div>
+    <div id="dirQuick" class="dirquick"></div>
+    <div id="dirList" class="dirlist"></div>
+    <div class="modalfoot"><span id="dirCur" class="dircur"></span><button type="button" class="modal-x" onclick="closeDirPicker()">取消</button><button type="button" class="primary" onclick="pickCurrentDir()">使用此文件夹</button></div>
+  </div>
+</div>
+
 <script>
 let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set(), closedCats=new Set();
 function fmtInterval(m){m=+m||360;if(m>=1440&&m%1440===0)return (m/1440)+' 天';if(m%60===0)return (m/60)+' 小时';return m+' 分钟';}
@@ -2960,7 +3073,7 @@ function saveScan(){
     body:JSON.stringify({scan_mode:m,scan_interval_min:v})})
   .then(r=>r.json()).then(d=>{feedback(scanMsg,d.msg,d.ok);refresh();});
 }
-function chosen(){return Array.from(document.querySelectorAll('.lib input:checked')).map(x=>x.value);}
+function chosen(){return Array.from(document.querySelectorAll('.lib input[type=checkbox]:checked')).map(x=>x.value);}
 function setServiceUI(on){
   if(serviceEnabled===on && document.getElementById('svcBadge').textContent===(on?'运行中':'已暂停'))return;
   serviceEnabled=on;
@@ -2976,17 +3089,110 @@ function toggleService(){
     body:JSON.stringify({enabled:!serviceEnabled})})
   .then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});
 }
+function libCardHTML(x, sel){
+  const dir=x.dir||'', fn=x.fnos_dir||'';
+  return '<div class="lib'+(x.custom?' custom':'')+'" data-name="'+esc(x.name)+'">'+
+    '<label class="libtop"><input type="checkbox" value="'+esc(x.name)+'"'+(sel.includes(x.name)?' checked':'')+'><span class="libname">'+esc(x.name)+'</span>'+
+    '<span class="libtag">自定义目录</span><span class="meta">'+x.videos+' 视频 / '+x.ass+' 弹幕</span></label>'+
+    '<div class="libdir"><input type="text" class="dirinp" value="'+esc(dir)+'" data-server="'+esc(dir)+'" data-fnos="'+esc(fn)+'" placeholder="本地目录（如 /vol2/1000/media/animation）" title="当前本地目录：'+esc(dir)+'">'+
+    '<button type="button" class="mini" data-act="pick">选择目录</button>'+
+    '<button type="button" class="mini ghost" data-act="reset" title="恢复为该影视库在飞牛上的原始目录">用飞牛目录</button></div></div>';
+}
 function renderLibs(list, sel){
   const wrap=document.getElementById('libs');
   const cur=Array.from(wrap.querySelectorAll('.lib')).map(e=>e.dataset.name);
   if(cur.length===list.length && cur.every((n,i)=>n===list[i].name)){
-    list.forEach((x,i)=>{wrap.children[i].querySelector('.meta').textContent=x.videos+' 视频 / '+x.ass+' 弹幕';});
+    list.forEach((x,i)=>{
+      const card=wrap.children[i];
+      card.querySelector('.meta').textContent=x.videos+' 视频 / '+x.ass+' 弹幕';
+      const inp=card.querySelector('.dirinp');
+      if(inp){
+        if(document.activeElement!==inp && inp.dataset.server!==(x.dir||'')){
+          inp.value=x.dir||''; inp.dataset.server=x.dir||'';
+          inp.title='当前本地目录：'+(x.dir||'');
+        }
+        inp.dataset.fnos=x.fnos_dir||'';
+      }
+      card.classList.toggle('custom', !!x.custom);
+    });
     return;
   }
   libData=list;
-  wrap.innerHTML=list.map(x=>'<label class="lib" data-name="'+x.name.replace(/"/g,'&quot;')+'"><input type="checkbox" value="'+x.name.replace(/"/g,'&quot;')+'"'+
-    (sel.includes(x.name)?' checked':'')+'><span>'+x.name+'</span><span class="meta">'+x.videos+' 视频 / '+x.ass+' 弹幕</span></label>').join('');
+  wrap.innerHTML=list.map(x=>libCardHTML(x,sel)).join('');
 }
+function selectAll(on){document.querySelectorAll('.lib input[type=checkbox]').forEach(x=>x.checked=on);}
+document.getElementById('libs').addEventListener('click',e=>{
+  const b=e.target.closest('button[data-act]');
+  if(!b)return;
+  e.preventDefault(); e.stopPropagation();
+  const card=b.closest('.lib'); if(!card)return;
+  const name=card.dataset.name, inp=card.querySelector('.dirinp');
+  if(b.dataset.act==='pick') openDirPicker(name, inp?inp.value.trim():'');
+  else if(b.dataset.act==='reset'){
+    const fn=(inp&&inp.dataset.fnos)||'';
+    if(inp) inp.value=fn;
+    saveDirOverride(name,'');
+  }
+});
+function collectDirOverrides(){
+  const o={};
+  document.querySelectorAll('#libs .lib').forEach(card=>{
+    const inp=card.querySelector('.dirinp'); if(!inp)return;
+    const v=inp.value.trim(), fn=inp.dataset.fnos||'';
+    if(v && v!==fn) o[card.dataset.name]=v;
+    else if(card.classList.contains('custom') && (!v || v===fn)) o[card.dataset.name]='';
+  });
+  return o;
+}
+let pickerLib='', pickerPath='/', pickerParent='/';
+function openDirPicker(lib, curPath){
+  pickerLib=lib;
+  document.getElementById('dirModalLib').textContent='影视库：'+lib;
+  document.getElementById('dirPath').value=curPath||'';
+  document.getElementById('dirList').innerHTML='<div class="empty">读取中…</div>';
+  document.getElementById('dirModal').classList.add('show');
+  dirGo(curPath||'');
+}
+function closeDirPicker(){document.getElementById('dirModal').classList.remove('show');}
+function dirGo(path){
+  const listEl=document.getElementById('dirList');
+  fetch('/api/fs_list?path='+encodeURIComponent(path||''))
+  .then(r=>r.json()).then(d=>{
+    if(d.path){pickerPath=d.path;document.getElementById('dirPath').value=d.path;document.getElementById('dirCur').textContent='当前：'+d.path;}
+    if(!d.ok){listEl.innerHTML='<div class="empty">'+esc(d.msg||'无法读取目录')+'</div>';return;}
+    pickerParent=d.parent||'/';
+    document.getElementById('dirQuick').innerHTML=(d.shortcuts||[]).map(sp=>'<button type="button" data-path="'+esc(sp)+'">'+esc(sp)+'</button>').join('');
+    const dirs=d.dirs||[];
+    listEl.innerHTML=dirs.length?dirs.map(x=>'<div class="dirrow"><span class="ico"></span><span class="dname" data-path="'+esc(x.path)+'" title="进入 '+esc(x.path)+'">'+esc(x.name)+'</span><button type="button" class="duse" data-path="'+esc(x.path)+'">选择此目录</button></div>').join(''):'<div class="empty">此目录下没有子文件夹，可直接点右下角「使用此文件夹」</div>';
+    listEl.scrollTop=0;
+  }).catch(e=>{listEl.innerHTML='<div class="empty">读取失败：'+esc(e)+'</div>';});
+}
+function dirUp(){dirGo(pickerParent||'/');}
+function pickCurrentDir(){useDir(pickerPath);}
+function useDir(path){
+  if(!pickerLib||!path)return;
+  const lib=pickerLib;
+  closeDirPicker();
+  saveDirOverride(lib, path);
+}
+function saveDirOverride(lib, path){
+  feedback(libMsg, path?('正在保存「'+lib+'」的本地目录…'):('正在恢复「'+lib+'」的飞牛目录…'), true);
+  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({dir_overrides:{[lib]:path}})})
+  .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();})
+  .catch(e=>feedback(libMsg,'保存失败：'+e,false));
+}
+document.getElementById('dirList').addEventListener('click',e=>{
+  const u=e.target.closest('.duse'); if(u){useDir(u.dataset.path);return;}
+  const n=e.target.closest('.dname'); if(n){dirGo(n.dataset.path);return;}
+});
+document.getElementById('dirQuick').addEventListener('click',e=>{
+  const b=e.target.closest('button[data-path]'); if(b)dirGo(b.dataset.path);
+});
+document.getElementById('dirUpBtn').addEventListener('click',dirUp);
+document.getElementById('dirGoBtn').addEventListener('click',()=>dirGo(document.getElementById('dirPath').value.trim()));
+document.getElementById('dirPath').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();dirGo(e.target.value.trim());}});
+document.getElementById('dirModal').addEventListener('click',e=>{if(e.target.id==='dirModal')closeDirPicker();});
 function selectAll(on){document.querySelectorAll('.lib input').forEach(x=>x.checked=on);}
 function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
   setServiceUI(d.service_enabled!==false);
@@ -3090,7 +3296,7 @@ function syncLibs(){feedback(libMsg,'正在同步飞牛影视库…',true);
   .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();})
   .catch(e=>feedback(libMsg,'同步失败：'+e,false));}
 function saveLibs(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({selected_libs:chosen(),workers:Math.max(1,Math.min(10,parseInt(workers.value,10)||3))})})
+  body:JSON.stringify({selected_libs:chosen(),dir_overrides:collectDirOverrides(),workers:Math.max(1,Math.min(10,parseInt(workers.value,10)||3))})})
   .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();});}
 function styleBody(){return {area:document.getElementById('area').value,
   speed:+document.getElementById('speed').value,font_size:+document.getElementById('font_size').value,
@@ -3229,6 +3435,8 @@ refresh();setInterval(refresh,4000);
                 return
             if self.path == "/api/sync_libs":
                 res = sync_fnos_libraries(cfg, force=True, reason="manual")
+                if res.get("ok"):
+                    stat_cache["ts"] = 0.0
                 self._send(json.dumps(res, ensure_ascii=False), "application/json; charset=utf-8")
                 return
             if not cfg.get("service_enabled", True) and self.path in ("/api/scan", "/api/fetch"):
@@ -3318,6 +3526,52 @@ refresh();setInterval(refresh,4000);
                         cfg["workers"] = w
                         wake_slots()
                         msg.append("并发下载数=%d" % w)
+                    if "dir_overrides" in d and isinstance(d["dir_overrides"], dict):
+                        fnos_map = cfg.get("lib_fnos") or {}
+                        libs_map = cfg.get("libraries") or {}
+                        clean, errs = {}, []
+                        for raw_name, raw_path in d["dir_overrides"].items():
+                            name = str(raw_name)
+                            if name not in libs_map and name not in fnos_map:
+                                errs.append("未知影视库 %s" % name)
+                                continue
+                            path = str(raw_path or "").strip()
+                            if path:
+                                path = os.path.normpath(path)
+                                if not path.startswith("/") or not os.path.isdir(path):
+                                    errs.append("%s 的目录不存在：%s" % (name, path))
+                                    continue
+                                fn_p = os.path.normpath(fnos_map.get(name) or "") if fnos_map.get(name) else ""
+                                if fn_p and fn_p == path:
+                                    path = ""   # 与飞牛原始目录相同：视为未覆盖
+                            clean[name] = path
+                        if errs:
+                            ok = False
+                            msg.append("本地目录未保存：" + "；".join(errs))
+                        else:
+                            ov = cfg.setdefault("lib_override", {})
+                            libs_map = cfg.setdefault("libraries", {})
+                            changed_dirs = False
+                            for name, path in clean.items():
+                                if path:
+                                    if ov.get(name) != path or libs_map.get(name) != path:
+                                        changed_dirs = True
+                                    ov[name] = path
+                                    libs_map[name] = path
+                                    msg.append("「%s」本地目录=%s" % (name, path))
+                                    log("设置影视库本地目录：%s -> %s" % (name, path))
+                                else:
+                                    base = fnos_map.get(name) or libs_map.get(name) or ""
+                                    if name in ov:
+                                        ov.pop(name, None)
+                                        changed_dirs = True
+                                    if base and libs_map.get(name) != base:
+                                        libs_map[name] = base
+                                        changed_dirs = True
+                                    msg.append("「%s」已恢复飞牛目录%s" % (name, ("：" + base) if base else ""))
+                                    log("恢复影视库飞牛目录：%s -> %s" % (name, base))
+                            if changed_dirs:
+                                stat_cache["ts"] = 0.0
                     if "scan_mode" in d:
                         m = normalize_scan_mode(d.get("scan_mode"))
                         old_m = normalize_scan_mode(cfg.get("scan_mode"))
@@ -3436,7 +3690,9 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(cfg["cache_file"])), exist_ok=True)
     cache = load_cache(cfg["cache_file"])
     META = {k[1:]: v for k, v in cache.items() if k.startswith("@")}
-    if init_scan_settings(cfg, args.interval if args.daemon else None):
+    ch1 = init_scan_settings(cfg, args.interval if args.daemon else None)
+    ch2 = init_lib_fields(cfg)
+    if ch1 or ch2:
         save_config(CONFIG_PATH, cfg)
     restore_done(cache, cfg)
 
