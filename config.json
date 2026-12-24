@@ -16,6 +16,7 @@
   "service_enabled": true,
   "ass": {
     "font": "Microsoft YaHei",
+    "area": "full",
     "font_size": 46,
     "opacity": 0.88,
     "max_lines": 12,

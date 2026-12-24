@@ -45,10 +45,118 @@ SCAN_LOCK = threading.Lock()
 SCAN_STOP = threading.Event()
 WEB_STATE = {"running": False, "restyle_running": False}
 TASK_LOCK = threading.Lock()
+CACHE_LOCK = threading.RLock()   # 保护 cache / META，避免多线程下载时 "dictionary changed size during iteration"
 TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
-TASK_DONE = deque(maxlen=300)  # 最近完成的视频任务
+TASK_DONE = deque(maxlen=1000)  # 最近完成的视频任务
 META = {}
 META_TTL = 21600
+MAX_WORKERS = 10               # 并发下载数上限（1-10）
+CONC_COND = threading.Condition()
+CONC_ACTIVE = 0                # 当前正在下载的任务数
+
+
+def worker_limit(cfg=None):
+    try:
+        return max(1, min(MAX_WORKERS, int((cfg or {}).get("workers", 3))))
+    except (ValueError, TypeError):
+        return 3
+
+
+def acquire_slot(cfg):
+    """动态并发闸门：同时下载的任务数不超过 cfg['workers']，修改后立即生效"""
+    global CONC_ACTIVE
+    with CONC_COND:
+        while CONC_ACTIVE >= worker_limit(cfg):
+            if SCAN_STOP.is_set():
+                return False
+            CONC_COND.wait(0.5)
+        if SCAN_STOP.is_set():
+            return False
+        CONC_ACTIVE += 1
+        return True
+
+
+def release_slot():
+    global CONC_ACTIVE
+    with CONC_COND:
+        CONC_ACTIVE = max(0, CONC_ACTIVE - 1)
+        CONC_COND.notify_all()
+
+
+def wake_slots():
+    with CONC_COND:
+        CONC_COND.notify_all()
+
+
+EP_SXXEXX_RE = re.compile(r"(?i)S(\d{1,2})\s*[._\- ]?\s*E(\d{1,4})")
+EP_CN_RE = re.compile(r"第\s*0*(\d{1,4})\s*[集话期回]")
+
+
+def split_episode(name):
+    """从文件名拆出 (剧名, 集标签, 排序号)；电影等无集数时集标签为空"""
+    stem = os.path.splitext(os.path.basename(name or ""))[0]
+    m = EP_SXXEXX_RE.search(stem)
+    if m:
+        series = stem[:m.start()].strip(" ._-　")
+        sn, ep = int(m.group(1)), int(m.group(2))
+        return series or stem, "S%02dE%02d" % (sn, ep), sn * 10000 + ep
+    m = EP_CN_RE.search(stem)
+    if m:
+        series = stem[:m.start()].strip(" ._-　")
+        ep = int(m.group(1))
+        return series or stem, "第%d集" % ep, ep
+    return stem, "", None
+
+
+def group_done(items):
+    """把已完成任务按 (影视库, 剧名) 分组，组内按集数倒序"""
+    groups, order = {}, []
+    for idx, t in enumerate(items):
+        name = t.get("name", "")
+        series = t.get("series") or ""
+        ep_label = t.get("ep") or ""
+        ep_order = None
+        if not series or not ep_label:
+            series, ep_label, ep_order = split_episode(name)
+        if ep_label:
+            m = EP_SXXEXX_RE.search(ep_label) or EP_CN_RE.search(ep_label)
+            if m:
+                gs = m.groups()
+                ep_order = (int(gs[0]) * 10000 + int(gs[1])) if len(gs) == 2 else int(gs[0])
+        lib = t.get("lib", "")
+        key = lib + "\x00" + series
+        g = groups.get(key)
+        if g is None:
+            g = {"key": lib + "|" + series, "lib": lib, "series": series,
+                 "has_ep": False, "latest": idx, "episodes": []}
+            groups[key] = g
+            order.append(key)
+        g["latest"] = idx
+        if ep_label:
+            g["has_ep"] = True
+        g["episodes"].append({
+            "name": name, "ep": ep_label, "order": ep_order,
+            "status": t.get("status", ""), "count": t.get("count", 0),
+            "source": t.get("source", ""), "ts": t.get("ts", ""),
+        })
+    out = []
+    for key in order:
+        g = groups[key]
+        eps = g["episodes"]
+        if any(e["order"] is not None for e in eps):
+            eps.sort(key=lambda e: (e["order"] is None, -(e["order"] or 0), e["name"]))
+        else:
+            eps.reverse()
+        out.append({
+            "key": g["key"], "lib": g["lib"], "series": g["series"],
+            "has_ep": g["has_ep"], "latest": g["latest"],
+            "total": len(eps),
+            "ok": sum(1 for e in eps if e["status"] in ("ok", "exists")),
+            "comments": sum(e.get("count", 0) for e in eps),
+            "episodes": eps,
+        })
+    out.sort(key=lambda g: -g["latest"])
+    return out
 
 
 def log(msg):
@@ -1337,11 +1445,52 @@ def ass_alpha(a):
     return "%02X" % int(round((1 - opacity) * 255))
 
 
-def lane_positions(count, res_y, margin=16):
-    """把可用高度均分为 count 条滚动轨道，行数变化时不会超出画面"""
+AREA_RATIOS = {"full": 1.0, "half": 0.5, "third": 1.0 / 3.0}
+AREA_NAMES = {"full": "全屏", "half": "半屏", "third": "三分之一屏"}
+
+
+def normalize_area(v):
+    """把显示区域参数归一化为 full / half / third"""
+    s = str(v or "full").strip().lower()
+    if s in ("half", "1/2", "0.5", "50", "半屏"):
+        return "half"
+    if s in ("third", "1/3", "0.33", "0.333", "33", "三分之一", "三分之一屏", "1/3屏"):
+        return "third"
+    return "full"
+
+
+def _lane_count(max_lines, res_y, area, size, margin=28):
+    ratio = AREA_RATIOS.get(normalize_area(area), 1.0)
+    line_h = max(18.0, float(size) * 1.35)
+    region_h = res_y * ratio
+    span = max(0.0, region_h - 8.0 - line_h - margin)
+    fit = max(1, int(span // line_h) + 1)
+    return max(1, min(48, int(max_lines), fit))
+
+
+def lane_positions(count, res_y, margin=28, area="full"):
+    """在所选显示区域（全屏/半屏/三分之一屏）内均分 count 条滚动轨道（顶部对齐）"""
+    ratio = AREA_RATIOS.get(normalize_area(area), 1.0)
+    region_h = res_y * ratio
     count = max(1, min(48, int(count)))
-    step = max(18.0, (res_y - margin * 2) / float(count))
-    return [int(margin + i * step) for i in range(count)]
+    if count == 1:
+        return [int(margin)]
+    step = max(18.0, (region_h - margin) / float(count))
+    return [int(round(margin + i * step)) for i in range(count)]
+
+
+def area_layout(res_y, area, size, margin=28):
+    """按显示区域(全屏/半屏/1/3屏)与字号自动计算轨道数与 y 坐标，避免重叠和裁切。
+    返回 (轨道数, y 坐标列表, 区域高度)。"""
+    ratio = AREA_RATIOS.get(normalize_area(area), 1.0)
+    line_h = max(18.0, float(size) * 1.35)
+    region_h = res_y * ratio
+    top = float(margin)
+    span = max(0.0, region_h - 8.0 - line_h - top)
+    fit = max(1, int(span // line_h) + 1)
+    n = max(1, min(48, fit))
+    step = span / (n - 1) if n > 1 else 0.0
+    return n, [int(round(top + i * step)) for i in range(n)], region_h
 
 
 def scroll_duration(width, speed, res_x):
@@ -1353,7 +1502,6 @@ def build_ass(comments, cfg):
     a = cfg.get("ass") or {}
     font = a.get("font", "Microsoft YaHei")
     size = max(16, int(a.get("font_size", 46)))
-    max_lines = max(1, int(a.get("max_lines", 12)))
     dur = max(1.0, float(a.get("duration", 8.0)))
     speed = max(20.0, float(a.get("speed", 220.0)))
     top_lines = max(1, int(a.get("top_lines", 3)))
@@ -1362,7 +1510,8 @@ def build_ass(comments, cfg):
     alpha_hex = ass_alpha(a)
     block = set(a.get("block_words") or [])
     max_comments = int(a.get("max_comments", 20000))
-    ys = lane_positions(max_lines, res_y)
+    area = normalize_area(a.get("area", "full"))
+    max_lines, ys, region_h = area_layout(res_y, area, size)
     lane_free = [0.0] * max_lines
     top_lane = [0.0] * top_lines
     bottom_lane = [0.0] * bottom_lines
@@ -1383,7 +1532,7 @@ def build_ass(comments, cfg):
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Scroll,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,2,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
+        "Style: Scroll,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
         "Style: Top,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,20,1" % (font, size, alpha_hex, alpha_hex),
         "Style: Bottom,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,2,10,10,20,1" % (font, size, alpha_hex, alpha_hex),
         "",
@@ -1413,14 +1562,15 @@ def build_ass(comments, cfg):
                 best = min(range(max_lines), key=lambda i: lane_free[i])
             y = ys[best]
             lane_free[best] = t0 + td * 0.85
-            effect = "{\\move(%d,%d,%d,%d)\\c%s}" % (res_x, y, -int(width), y, color)
+            # an8 顶部对齐：y 即文字上沿，避免第一行跑到画面外被裁掉
+            effect = "{\\an8\\move(%d,%d,%d,%d)\\c%s}" % (res_x, y, -int(width), y, color)
             style = "Scroll"
             t1 = t0 + td
         elif mode == 2:
             best = next((i for i, ft in enumerate(bottom_lane) if ft <= t0), None)
             if best is None:
                 best = min(range(bottom_lines), key=lambda i: bottom_lane[i])
-            y = res_y - 30 - best * int(size * 1.35)
+            y = int(region_h - 24 - best * size * 1.35)
             bottom_lane[best] = t0 + dur * 0.8
             effect = "{\\an2\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
             style = "Bottom"
@@ -1429,7 +1579,7 @@ def build_ass(comments, cfg):
             best = next((i for i, ft in enumerate(top_lane) if ft <= t0), None)
             if best is None:
                 best = min(range(top_lines), key=lambda i: top_lane[i])
-            y = 20 + best * int(size * 1.35)
+            y = 32 + best * int(size * 1.35)
             top_lane[best] = t0 + dur * 0.8
             effect = "{\\an8\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
             style = "Top"
@@ -1473,26 +1623,27 @@ def parse_ass_tags(text):
     pos_anchor = re.search(r"\\an(\d)", tags)
     rest = MOVE_RE.sub("", POS_RE.sub("", tags))
     rest = re.sub(r"\\(?:move|pos)\b[^\\]*", "", rest)
+    rest = re.sub(r"\\an\d", "", rest)
     return prefix, suffix, rest, (mv, ps, pos_anchor.group(1) if pos_anchor else "")
 
 
 def restyle_ass_file(path, cfg):
-    """按当前「行数 / 速度 / 字号 / 透明度」重排已生成的 ASS 弹幕文件（不重新下载）"""
+    """按当前「显示区域 / 速度 / 字号 / 透明度」重排已生成的 ASS 弹幕文件（不重新下载）"""
     a = cfg.get("ass") or {}
     size = max(16, int(a.get("font_size", 46)))
-    max_lines = max(1, int(a.get("max_lines", 12)))
     dur = max(1.0, float(a.get("duration", 8.0)))
     speed = max(20.0, float(a.get("speed", 220.0)))
     top_lines = max(1, int(a.get("top_lines", 3)))
     bottom_lines = max(1, int(a.get("bottom_lines", 3)))
+    area = normalize_area(a.get("area", "full"))
     alpha_hex = ass_alpha(a)
     with open(path, encoding="utf-8-sig", errors="replace") as f:
         raw = f.read()
     lines = raw.replace("\r\n", "\n").split("\n")
     res_x, res_y = 1920, 1080
-    s_fmt_idx, e_fmt_idx, t_fmt_idx = None, None, None
+    s_fmt_idx, e_fmt_idx, t_fmt_idx, st_fmt_idx = None, None, None, None
     section = ""
-    ys = lane_positions(max_lines, res_y)
+    max_lines, ys, region_h = area_layout(res_y, area, size)
     lane_free = [0.0] * max_lines
     top_lane = [0.0] * top_lines
     bottom_lane = [0.0] * bottom_lines
@@ -1517,7 +1668,8 @@ def restyle_ass_file(path, cfg):
                 res_y = max(240, int(s.split(":", 1)[1].strip()))
             except ValueError:
                 pass
-            ys = lane_positions(max_lines, res_y)
+            max_lines, ys, region_h = area_layout(res_y, area, size)
+            lane_free = [0.0] * max_lines
             out.append(line)
             continue
         if section == "[V4+ Styles]":
@@ -1536,6 +1688,11 @@ def restyle_ass_file(path, cfg):
                         i = hdr.index(key)
                         if i < len(cols) and re.match(r"^&H[0-9A-Fa-f]{8}$", cols[i]):
                             cols[i] = "&H" + alpha_hex + cols[i][4:]
+                # 滚动样式改为顶部对齐，配合 \move 的 y 坐标不再裁掉最上一行
+                if cols and cols[0].strip().lower() == "scroll" and "alignment" in hdr:
+                    ai = hdr.index("alignment")
+                    if ai < len(cols):
+                        cols[ai] = "8"
                 out.append("Style: " + ",".join(cols))
                 continue
             out.append(line)
@@ -1545,6 +1702,7 @@ def restyle_ass_file(path, cfg):
             s_fmt_idx = fmt.index("start") if "start" in fmt else 1
             e_fmt_idx = fmt.index("end") if "end" in fmt else 2
             t_fmt_idx = fmt.index("text") if "text" in fmt else 9
+            st_fmt_idx = fmt.index("style") if "style" in fmt else 3
             out.append(line)
             continue
         if section == "[Events]" and s.lower().startswith("dialogue:") and s_fmt_idx is not None:
@@ -1556,7 +1714,32 @@ def restyle_ass_file(path, cfg):
             t0 = ass_time_to_sec(cols[s_fmt_idx])
             text = cols[t_fmt_idx]
             prefix, suffix, rest, (mv, ps, anchor) = parse_ass_tags(text)
+            style_name = cols[st_fmt_idx].strip() if st_fmt_idx is not None and st_fmt_idx < len(cols) else ""
             if mv is None:
+                # 顶部/底部固定弹幕也随显示区域收拢（半屏 / 三分之一屏）
+                if ps is not None and style_name in ("Top", "Bottom") and anchor in ("2", "8"):
+                    color = ""
+                    cm = re.search(r"\\(?:1?c)&H[0-9A-Fa-f]+", rest)
+                    if cm:
+                        color = "\\c&H" + cm.group(0).split("&H", 1)[1]
+                        rest = rest.replace(cm.group(0), "")
+                    if style_name == "Top":
+                        best = next((i for i, ft in enumerate(top_lane) if ft <= t0), None)
+                        if best is None:
+                            best = min(range(top_lines), key=lambda i: top_lane[i])
+                        top_lane[best] = t0 + dur * 0.8
+                        ny = 32 + best * int(size * 1.35)
+                    else:
+                        best = next((i for i, ft in enumerate(bottom_lane) if ft <= t0), None)
+                        if best is None:
+                            best = min(range(bottom_lines), key=lambda i: bottom_lane[i])
+                        bottom_lane[best] = t0 + dur * 0.8
+                        ny = int(region_h - 24 - best * size * 1.35)
+                    tags = "\\an%s\\pos(%d,%d)" % (anchor, res_x // 2, ny) + color + (("\\" + rest.lstrip("\\")) if rest else "")
+                    cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
+                    out.append("Dialogue: " + ",".join(cols))
+                    changed += 1
+                    continue
                 out.append(line)
                 continue
             x1, y1, x2, y2 = [float(mv.group(i)) for i in (1, 2, 3, 4)]
@@ -1573,7 +1756,8 @@ def restyle_ass_file(path, cfg):
             if cm:
                 color = "\\c&H" + cm.group(0).split("&H", 1)[1]
                 rest = rest.replace(cm.group(0), "")
-            tags = "\\move(%d,%d,%d,%d)" % (res_x, y, -int(width), y) + color + (("\\" + rest.lstrip("\\")) if rest else "")
+            an = anchor if anchor in ("7", "8", "9") else "8"
+            tags = "\\an%s\\move(%d,%d,%d,%d)" % (an, res_x, y, -int(width), y) + color + (("\\" + rest.lstrip("\\")) if rest else "")
             cols[0] = cols[0].strip()
             cols[e_fmt_idx] = ass_time(t0 + td)
             cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
@@ -1602,8 +1786,9 @@ def restyle_libraries(cfg, libs=None):
             for fn in names:
                 if fn.endswith("_danmu].ass"):
                     files.append(os.path.join(root, fn))
-    log("开始重排弹幕样式: %d 个 ASS 文件（行数=%s, 速度=%s px/s）" % (
-        len(files), (cfg.get("ass") or {}).get("max_lines"), (cfg.get("ass") or {}).get("speed")))
+    log("开始重排弹幕样式: %d 个 ASS 文件（显示区域=%s, 速度=%s px/s）" % (
+        len(files), AREA_NAMES.get(normalize_area((cfg.get("ass") or {}).get("area")), "全屏"),
+        (cfg.get("ass") or {}).get("speed")))
     total, done = 0, 0
     for p in sorted(files):
         try:
@@ -1688,9 +1873,10 @@ def load_cache(path):
 def save_cache(path, cache):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cache, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    with CACHE_LOCK:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
 
 
 def find_existing_danmu(path, meta):
@@ -1719,7 +1905,8 @@ def process_video(path, cfg, cache, force=False):
     key = os.path.abspath(path)
     ass_path = os.path.splitext(path)[0] + "_danmu].ass"
     meta = parse_media(path, cfg.get("aliases"))
-    old = cache.get(key)
+    with CACHE_LOCK:
+        old = dict(cache.get(key) or {}) or None
     if not force:
         existing = find_existing_danmu(path, meta)
         if existing and os.path.isfile(existing):
@@ -1728,8 +1915,9 @@ def process_video(path, cfg, cache, force=False):
         # 复用已存在的弹幕文件（含 Emby 弹幕插件此前生成的），绝不覆盖外挂字幕
         with open(ass_path, encoding="utf-8-sig", errors="ignore") as f:
             cnt = sum(1 for line in f if line.startswith("Dialogue: "))
-        cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": "existing",
-                      "count": cnt, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
+        with CACHE_LOCK:
+            cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": "existing",
+                          "count": cnt, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
         return "exists", cnt
     if not force and old and old.get("mtime") == st.st_mtime and old.get("size") == st.st_size:
         if old.get("miss") and time.time() - old.get("ts", 0) < 86400:
@@ -1754,8 +1942,9 @@ def process_video(path, cfg, cache, force=False):
             break
     if not comments:
         log("  未找到弹幕: %s" % meta["title"])
-        cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "miss": True,
-                      "ts": time.time(), "title": meta["title"]}
+        with CACHE_LOCK:
+            cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "miss": True,
+                          "ts": time.time(), "title": meta["title"]}
         return "miss", 0
     content, count = build_ass(comments, cfg)
     with open(ass_path, "w", encoding="utf-8-sig") as f:
@@ -1764,18 +1953,21 @@ def process_video(path, cfg, cache, force=False):
         os.chmod(ass_path, 0o644)
     except Exception:
         pass
-    cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": src,
-                  "count": count, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
+    with CACHE_LOCK:
+        cache[key] = {"mtime": st.st_mtime, "size": st.st_size, "source": src,
+                      "count": count, "ass": ass_path, "ts": time.time(), "title": meta["title"]}
     log("  已写入 %s (%d 条, 来源 %s)" % (os.path.basename(ass_path), count, src))
     return "ok", count
 
 
 def sync_meta(cache):
-    for k in list(cache.keys()):
-        if k.startswith("@"):
-            del cache[k]
-    for k, v in META.items():
-        cache["@" + k] = v
+    meta_snap = dict(META)   # dict 浅拷贝在 GIL 下是原子的
+    with CACHE_LOCK:
+        for k in list(cache.keys()):
+            if k.startswith("@"):
+                del cache[k]
+        for k, v in meta_snap.items():
+            cache["@" + k] = v
 
 
 def run_scan(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
@@ -1798,27 +1990,67 @@ def lib_name_for(path, cfg):
     return ""
 
 
-def process_tracked(path, cfg, cache, force):
-    """包装 process_video，同步维护 Web 队列 / 已完成列表"""
-    with TASK_LOCK:
-        for t in TASK_QUEUE:
-            if t["file"] == path:
-                t["status"] = "running"
-                break
-    try:
-        status, count = process_video(path, cfg, cache, force)
-        src = (cache.get(os.path.abspath(path)) or {}).get("source", "")
-    except Exception as e:
-        log("  任务异常 %s: %s" % (os.path.basename(path), e))
-        status, count, src = "miss", 0, str(e)[:80]
-    with TASK_LOCK:
-        TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["file"] != path]
-        TASK_DONE.append({
-            "name": os.path.basename(path), "lib": lib_name_for(path, cfg),
+def restore_done(cache, cfg):
+    """启动时从缓存恢复「已完成」列表，重启/更新容器后按剧集分组的记录不丢"""
+    rows = []
+    with CACHE_LOCK:
+        snap = list(cache.items())
+    for k, v in snap:
+        if k.startswith("@") or not isinstance(v, dict):
+            continue
+        ts = v.get("ts")
+        if not isinstance(ts, (int, float)):
+            continue
+        if v.get("miss"):
+            status, count, src = "miss", 0, ""
+        elif v.get("ass") and os.path.isfile(v["ass"]):
+            status = "exists" if v.get("source") == "existing" else "ok"
+            count, src = int(v.get("count", 0) or 0), v.get("source", "")
+        else:
+            continue
+        name = os.path.basename(k)
+        series, ep_label, _ = split_episode(name)
+        rows.append((ts, {
+            "name": name, "lib": lib_name_for(k, cfg), "series": series, "ep": ep_label,
             "status": status, "count": count, "source": src,
-            "ts": time.strftime("%H:%M:%S"),
-        })
-    return status, count
+            "ts": time.strftime("%H:%M:%S", time.localtime(ts)),
+        }))
+    rows.sort(key=lambda x: x[0])
+    with TASK_LOCK:
+        TASK_DONE.clear()
+        for _, r in rows[-TASK_DONE.maxlen:]:
+            TASK_DONE.append(r)
+
+
+def process_tracked(path, cfg, cache, force):
+    """包装 process_video，同步维护 Web 队列 / 已完成列表（受动态并发闸门限制）"""
+    if not acquire_slot(cfg):
+        return "skip", 0
+    try:
+        with TASK_LOCK:
+            for t in TASK_QUEUE:
+                if t["file"] == path:
+                    t["status"] = "running"
+                    break
+        try:
+            status, count = process_video(path, cfg, cache, force)
+            src = (cache.get(os.path.abspath(path)) or {}).get("source", "")
+        except Exception as e:
+            log("  任务异常 %s: %s" % (os.path.basename(path), e))
+            status, count, src = "miss", 0, str(e)[:80]
+        name = os.path.basename(path)
+        series, ep_label, _ = split_episode(name)
+        with TASK_LOCK:
+            TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["file"] != path]
+            TASK_DONE.append({
+                "name": name, "lib": lib_name_for(path, cfg),
+                "series": series, "ep": ep_label,
+                "status": status, "count": count, "source": src,
+                "ts": time.strftime("%H:%M:%S"),
+            })
+        return status, count
+    finally:
+        release_slot()
 
 
 def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs=None):
@@ -1836,9 +2068,10 @@ def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs
                           "lib": lib_name_for(p, cfg), "status": "queued"} for p in videos]
     stats = {"ok": 0, "exists": 0, "skip": 0, "miss": 0, "no-title": 0, "comments": 0}
     lock = threading.Lock()
-    workers = max(1, int(cfg.get("workers", 3)))
+    log("并发下载数: %d（可在 Web 界面随时调整 1-10）" % worker_limit(cfg))
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        # 线程池固定开到上限，实际并发由 acquire_slot 按 cfg['workers'] 动态控制
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
             futs = {ex.submit(process_tracked, p, cfg, cache, force): p for p in videos}
             for i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
                 if SCAN_STOP.is_set():
@@ -1907,16 +2140,21 @@ def make_handler(cfg, cache, state):
 
         def do_GET(self):
             if self.path.startswith("/api/status"):
-                items = [v for k, v in cache.items() if not k.startswith("@") and isinstance(v, dict)]
+                with CACHE_LOCK:
+                    items = [v for k, v in cache.items() if not k.startswith("@") and isinstance(v, dict)]
                 libs = library_stats()
                 with TASK_LOCK:
                     queue_snap = [dict(t) for t in TASK_QUEUE[:60]]
                     queue_total = len(TASK_QUEUE)
-                    done_snap = list(TASK_DONE)[-60:][::-1]
-                    done_total = len(TASK_DONE)
+                    done_all = list(TASK_DONE)
+                done_snap = done_all[-60:][::-1]
+                done_total = len(done_all)
+                done_groups = group_done(done_all)
                 self._send(json.dumps({
                     "queue": queue_snap, "queue_total": queue_total,
                     "completed": done_snap, "completed_total": done_total,
+                    "done_groups": done_groups,
+                    "workers": worker_limit(cfg),
                     "running": state["running"], "restyle_running": state["restyle_running"],
                     "service_enabled": cfg.get("service_enabled", True),
                     "cached": len(items), "ass_files": sum(x["ass"] for x in libs),
@@ -1924,7 +2162,7 @@ def make_handler(cfg, cache, state):
                     "logs": list(LOG_LINES)[-100:], "sources": cfg.get("sources"),
                     "libraries": libs,
                     "selected_libs": cfg.get("selected_libs") or list((cfg.get("libraries") or {}).keys()),
-                    "ass": cfg.get("ass") or {},
+                    "ass": dict(cfg.get("ass") or {}, area=normalize_area((cfg.get("ass") or {}).get("area"))),
                     "dandanplay": {"enabled": cfg.get("dandanplay", {}).get("enabled", False),
                                    "app_id": cfg.get("dandanplay", {}).get("app_id", "")},
                     "fnos": {"base": (cfg.get("fnos") or {}).get("base", ""),
@@ -1978,7 +2216,22 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .st.run{background:#dbeafe;color:#1d4ed8}.st.wait{background:#f3f4f6;color:#6b7280}
 .st.ok{background:#dcfce7;color:#15803d}.st.exists,.st.skip{background:#fef3c7;color:#92400e}
 .st.miss,.st.no-title{background:#fee2e2;color:#b91c1c}
+.st.part{background:#fef3c7;color:#92400e}
 .empty{color:#9ca3af;text-align:center;padding:24px 0}
+.grp{border:1px solid #e5e7eb;border-radius:8px;margin-bottom:6px;background:#fff;overflow:hidden}
+.grphead{display:flex;align-items:center;gap:6px;padding:7px 9px;cursor:pointer;font-size:12px;user-select:none}
+.grphead:hover{background:#f1f5f9}
+.grphead .st{flex-shrink:0;margin-right:0}
+.caret{width:10px;color:#6b7280;font-size:9px;flex-shrink:0;transition:transform .15s;display:inline-block}
+.grp.open .caret{transform:rotate(90deg)}
+.grpname{font-weight:600;color:#111827;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.grpmeta{color:#6b7280;font-size:11px;flex-shrink:0}
+.eps{display:none;border-top:1px solid #f3f4f6;padding:4px 6px 4px 20px;background:#fcfcfd}
+.grp.open .eps{display:block}
+.eprow{display:flex;align-items:center;gap:6px;padding:4px 7px;margin:3px 0;border-radius:5px;background:#fff;border:1px solid #f3f4f6;font-size:12px}
+.eprow .st{flex-shrink:0;margin-right:0}
+.epname{font-weight:600;color:#374151;white-space:nowrap}
+.epmeta{color:#6b7280;font-size:11px;flex-shrink:0}
 </style></head><body>
 <h1>飞牛影视弹幕下载器 <span class="tag">按库下载 · 自定义样式</span></h1>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
@@ -1987,8 +2240,8 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 <div class="card" id="stat"></div>
 
 <div class="card"><h2>① 连接飞牛影视（分享部署时填写自己的服务器）</h2>
-<p class="muted">填写飞牛影视后台地址（如 http://192.168.1.100:5666）、账号和密码，登录成功后自动读取该账号下的影视库并更新下方列表；凭证仅保存在本机配置中。</p>
-<div class="onerow"><input id="fnosBase" placeholder="http://192.168.1.100:5666">
+<p class="muted">填写飞牛影视后台地址（如 http://192.168.50.130:5666）、账号和密码，登录成功后自动读取该账号下的影视库并更新下方列表；凭证仅保存在本机配置中。</p>
+<div class="onerow"><input id="fnosBase" placeholder="http://192.168.50.130:5666">
 <input id="fnosUser" placeholder="飞牛账号"><input id="fnosPass" type="password" placeholder="飞牛密码">
 <button onclick="doFnos()">登录并读取媒体库</button><span id="fnosMsg" class="feedback"></span></div></div>
 
@@ -2002,12 +2255,18 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 <button class="secondary" onclick="selectAll(true)">全选</button>
 <button class="secondary" onclick="selectAll(false)">清空</button>
 <label style="font-size:13px;margin-left:6px"><input type="checkbox" id="force" style="width:14px"> 强制重新下载</label>
-</div><span id="msg"></span><span id="libMsg" class="feedback"></span></div>
+</div><span id="msg"></span><span id="libMsg" class="feedback"></span>
+<div class="fields" style="margin:12px 0 0">
+<label>并发下载数（同时下载几个弹幕）<input type="number" id="workers" min="1" max="10" step="1" list="workersOpts" style="width:76px"></label>
+<datalist id="workersOpts"><option value="1"></option><option value="2"></option><option value="3"></option><option value="4"></option><option value="5"></option><option value="6"></option><option value="7"></option><option value="8"></option><option value="9"></option><option value="10"></option></datalist>
+<button class="secondary" onclick="saveWorkers()">保存并发数</button><span id="workersMsg" class="feedback"></span>
+<span class="muted" style="margin:0">可选 1-10 或直接输入，保存后对正在进行的下载也立即生效</span>
+</div></div>
 
-<div class="card"><h2>③ 弹幕样式设置（行数 / 速度）</h2>
-<p class="muted">保存后对「新下载的弹幕」生效；点击「应用到已有弹幕」可按新设置重排所选库中已生成的 ASS 文件，无需重新下载。速度越大滚得越快，行数越多同屏弹幕越密集。</p>
+<div class="card"><h2>③ 弹幕样式设置（显示区域 / 速度）</h2>
+<p class="muted">保存后对「新下载的弹幕」生效；点击「保存并应用到已有弹幕」可按新设置重排所选库中已生成的 ASS 文件，无需重新下载。显示区域决定弹幕铺满整屏、上半屏（半屏）还是上方三分之一屏，行数会按区域高度与字号自动适配；速度越大滚得越快。</p>
 <div class="fields">
-<label>滚动行数 <input type="number" id="max_lines" min="1" max="30"></label>
+<label>显示区域 <select id="area" style="padding:6px 8px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;background:#fff"><option value="full">全屏</option><option value="half">半屏（上半屏）</option><option value="third">三分之一屏</option></select></label>
 <label>滚动速度(px/s) <input type="number" id="speed" min="40" max="800" step="10"></label>
 <label>字号 <input type="number" id="font_size" min="18" max="80"></label>
 <label>不透明度 <input type="number" id="opacity" min="0.2" max="1" step="0.05"></label>
@@ -2035,7 +2294,7 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 
 <div class="card"><h2>运行日志</h2><pre id="logs"></pre></div>
 <script>
-let firstLoad=true, libData=[], serviceEnabled=true, lastSel='';
+let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set();
 function chosen(){return Array.from(document.querySelectorAll('.lib input:checked')).map(x=>x.value);}
 function setServiceUI(on){
   if(serviceEnabled===on && document.getElementById('svcBadge').textContent===(on?'运行中':'已暂停'))return;
@@ -2073,10 +2332,12 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
   logs.textContent=d.logs.slice().reverse().join('\n');
   renderTasks(d);
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
-    ['max_lines','speed','font_size','opacity','duration'].forEach(k=>{if(d.ass&&d.ass[k]!==undefined)document.getElementById(k).value=d.ass[k];});
+    if(d.ass)area.value=d.ass.area||'full';
+    ['speed','font_size','opacity','duration'].forEach(k=>{if(d.ass&&d.ass[k]!==undefined)document.getElementById(k).value=d.ass[k];});
     appid.value=d.dandanplay.app_id||'';
     if(d.fnos){fnosBase.value=d.fnos.base||'';fnosUser.value=d.fnos.username||'';
       fnosPass.placeholder=d.fnos.has_password?'已保存，留空沿用':'飞牛密码';}
+    workers.value=d.workers||3;
     lastSel=(d.selected_libs||[]).join('|');
     firstLoad=false;}else{
       let selKey=(d.selected_libs||[]).join('|');
@@ -2093,16 +2354,53 @@ function feedback(el,text,ok){el.textContent=text;el.title=text;el.className='fe
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 const ST={running:'运行中',queued:'排队中',ok:'新弹幕',exists:'已有',skip:'跳过',miss:'未找到','no-title':'无片名'};
 function renderTasks(d){
+  lastStatus=d;
   qCount.textContent=d.queue_total||0;dCount.textContent=d.completed_total||0;
   let q=d.queue||[];
   queueList.innerHTML=q.length?q.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+(t.status==='running'?'run':'wait')+'">'+(t.status==='running'?'运行中':'排队中')+'</span>'+esc((t.lib?t.lib+' / ':'')+t.name)+'</div>').join(''):'<div class="empty">暂无待处理任务</div>';
-  let c=d.completed||[];
-  doneList.innerHTML=c.length?c.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+esc(t.status)+'">'+esc(ST[t.status]||t.status)+'</span>'+esc((t.lib?t.lib+' / ':'')+t.name)+(t.count?' <span style="color:#6b7280">('+t.count+'条)</span>':'')+'</div>').join(''):'<div class="empty">暂无已完成记录</div>';
+  renderDone(d);
+}
+function stTag(s){return '<span class="st '+esc(s)+'">'+esc(ST[s]||s)+'</span>';}
+function renderDone(d){
+  const el=document.getElementById('doneList');
+  const st=el.scrollTop;
+  const gs=d.done_groups||[];
+  if(!gs.length){el.innerHTML='<div class="empty">暂无已完成记录</div>';return;}
+  let html='';
+  gs.forEach(g=>{
+    if(!g.has_ep){
+      const e=(g.episodes||[])[0]||{};
+      html+='<div class="taskrow" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+esc((g.lib?g.lib+' / ':'')+(e.name||g.series))+(e.count?' <span style="color:#6b7280">('+e.count+'条)</span>':'')+'</div>';
+      return;
+    }
+    const open=openGroups.has(g.key);
+    const badge=g.ok===g.total?'<span class="st ok">已完成</span>':'<span class="st part">'+g.ok+'/'+g.total+' 成功</span>';
+    const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
+    html+='<div class="grp'+(open?' open':'')+'" data-key="'+esc(g.key)+'">'+
+      '<div class="grphead" data-key="'+esc(g.key)+'"><span class="caret">▶</span>'+badge+
+      '<span class="grpname">'+esc((g.lib?g.lib+' / ':'')+g.series)+'</span>'+
+      '<span class="grpmeta">'+g.total+' 集 · '+g.comments+' 条</span></div>'+
+      '<div class="eps">'+eps+'</div></div>';
+  });
+  el.innerHTML=html;el.scrollTop=st;
+}
+document.getElementById('doneList').addEventListener('click',e=>{
+  const h=e.target.closest('.grphead');if(!h)return;
+  const k=h.dataset.key;
+  if(openGroups.has(k))openGroups.delete(k);else openGroups.add(k);
+  if(lastStatus)renderDone(lastStatus);
+});
+function saveWorkers(){
+  const w=Math.max(1,Math.min(10,parseInt(workers.value,10)||3));
+  workers.value=w;
+  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({workers:w})})
+  .then(r=>r.json()).then(d=>{feedback(workersMsg,d.msg,d.ok);refresh();});
 }
 function saveLibs(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({selected_libs:chosen()})})
+  body:JSON.stringify({selected_libs:chosen(),workers:Math.max(1,Math.min(10,parseInt(workers.value,10)||3))})})
   .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();});}
-function styleBody(){return {max_lines:+document.getElementById('max_lines').value,
+function styleBody(){return {area:document.getElementById('area').value,
   speed:+document.getElementById('speed').value,font_size:+document.getElementById('font_size').value,
   opacity:+document.getElementById('opacity').value,duration:+document.getElementById('duration').value};}
 function saveStyle(restyle){if(restyle&&!serviceEnabled){msg.textContent='服务已暂停，请先开启服务';return;}
@@ -2261,6 +2559,14 @@ refresh();setInterval(refresh,4000);
                     if "selected_libs" in d and isinstance(d["selected_libs"], list):
                         cfg["selected_libs"] = d["selected_libs"]
                         msg.append("已保存所选影视库（%s），定时扫描立即按此生效" % (", ".join(d["selected_libs"]) or "无"))
+                    if "workers" in d:
+                        try:
+                            w = max(1, min(MAX_WORKERS, int(float(d["workers"]))))
+                        except (ValueError, TypeError):
+                            w = worker_limit(cfg)
+                        cfg["workers"] = w
+                        wake_slots()
+                        msg.append("并发下载数=%d" % w)
                     if "ass" in d and isinstance(d["ass"], dict):
                         a = cfg.setdefault("ass", {})
                         for k in ("max_lines", "speed", "font_size", "opacity", "duration"):
@@ -2279,7 +2585,10 @@ refresh();setInterval(refresh,4000);
                                     a[k] = max(0.2, min(1.0, v))
                                 elif k == "duration":
                                     a[k] = max(2, min(20, v))
-                        msg.append("行数=%s 速度=%s" % (a.get("max_lines"), a.get("speed")))
+                        if "area" in d["ass"]:
+                            a["area"] = normalize_area(d["ass"]["area"])
+                        msg.append("显示区域=%s 速度=%s" % (
+                            AREA_NAMES.get(normalize_area(a.get("area")), "全屏"), a.get("speed")))
                     if "app_id" in d or "app_secret" in d:
                         dd = cfg.setdefault("dandanplay", {})
                         dd["app_id"] = d.get("app_id", dd.get("app_id", "")).strip()
@@ -2287,10 +2596,11 @@ refresh();setInterval(refresh,4000);
                         ok, verify_msg = dandan_verify(dd)
                         dd["enabled"] = ok
                         META.clear()
-                        for k in list(cache.keys()):
-                            if k.startswith("@") or (isinstance(cache[k], dict) and cache[k].get("miss")):
-                                del cache[k]
-                        save_cache(cfg["cache_file"], cache)
+                        with CACHE_LOCK:
+                            for k in list(cache.keys()):
+                                if k.startswith("@") or (isinstance(cache[k], dict) and cache[k].get("miss")):
+                                    del cache[k]
+                            save_cache(cfg["cache_file"], cache)
                         msg.append(verify_msg)
                         log("弹弹play凭证校验：%s" % verify_msg)
                     save_config(CONFIG_PATH, cfg)
@@ -2344,12 +2654,19 @@ def main():
 
     CONFIG_PATH = os.path.abspath(args.config)
     cfg = load_config(CONFIG_PATH)
+    ass_d = cfg.setdefault("ass", {})
+    ass_d["area"] = normalize_area(ass_d.get("area", "full"))
+    try:
+        cfg["workers"] = max(1, min(MAX_WORKERS, int(cfg.get("workers", 3))))
+    except (ValueError, TypeError):
+        cfg["workers"] = 3
     if args.media_dir:
         cfg["media_dirs"] = args.media_dir
         cfg["libraries"] = {"自定义": args.media_dir[0]}
     os.makedirs(os.path.dirname(os.path.abspath(cfg["cache_file"])), exist_ok=True)
     cache = load_cache(cfg["cache_file"])
     META = {k[1:]: v for k, v in cache.items() if k.startswith("@")}
+    restore_done(cache, cfg)
 
     if args.status:
         items = [v for k, v in cache.items() if not k.startswith("@") and isinstance(v, dict)]
