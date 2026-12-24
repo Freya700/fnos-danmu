@@ -46,6 +46,8 @@ SCAN_STOP = threading.Event()
 WEB_STATE = {"running": False, "restyle_running": False}
 LAST_DISCOVER = {"ts": 0.0, "mode": "local", "api": False, "api_files": 0, "queued": 0}
 WATCH_STATE = {"active": False, "files": 0, "pending": 0, "dirs": 0, "last_event": ""}
+LIB_SYNC_LOCK = threading.Lock()
+LAST_LIB_SYNC = {"ts": 0.0, "at": "", "added": [], "removed": [], "changed": []}
 TASK_LOCK = threading.Lock()
 CACHE_LOCK = threading.RLock()   # 保护 cache / META，避免多线程下载时 "dictionary changed size during iteration"
 TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
@@ -451,6 +453,78 @@ def fnos_api_get(cfg, method, path, body=None):
     if not msg and isinstance(j, dict):
         msg = str(j.get("msg") or j.get("message") or "飞牛接口返回异常")
     return None, msg or "飞牛接口不可用"
+
+
+def _parse_fnos_libs(libs):
+    """把飞牛 /mdb/list 返回的媒体库列表解析成 {库名: 目录}"""
+    mapping = {}
+    if isinstance(libs, list):
+        for lib in libs:
+            if not isinstance(lib, dict):
+                continue
+            name = lib.get("name")
+            dirs = lib.get("dir_list")
+            if name and isinstance(dirs, list) and dirs:
+                mapping[str(name)] = str(dirs[0]).rstrip("/")
+    return mapping
+
+
+def sync_fnos_libraries(cfg, force=False, reason="auto"):
+    """同步飞牛影视库列表到本地配置：新增库自动加入并勾选，已移除的库从映射去掉，保留已有勾选状态。
+    默认 30 秒内只同步一次；force=True 用于手动点「同步飞牛影视库」。"""
+    fn = cfg.get("fnos") or {}
+    if not (fn.get("base") and fn.get("username") and (fn.get("password") or fn.get("token"))):
+        return {"ok": False, "msg": "尚未配置飞牛影视账号，请先在 ① 登录飞牛影视", "skipped": True}
+    with LIB_SYNC_LOCK:
+        now = time.time()
+        if not force and LAST_LIB_SYNC.get("ts") and now - LAST_LIB_SYNC["ts"] < 30:
+            return {"ok": True, "msg": "刚刚已同步过影视库", "skipped": True}
+        j, err = fnos_api_get(cfg, "GET", "/v/api/v1/mdb/list")
+        LAST_LIB_SYNC["ts"] = time.time()
+        if not j:
+            return {"ok": False, "msg": "读取飞牛影视库失败：%s" % (err or "接口不可用")}
+        mapping = _parse_fnos_libs(j.get("data"))
+        if not mapping:
+            return {"ok": False, "msg": "飞牛返回的影视库列表为空（可能接口暂不可用）"}
+        old = dict(cfg.get("libraries") or {})
+        old_sel = list(cfg.get("selected_libs") or [])
+        added = [n for n in mapping if n not in old]
+        removed = [n for n in old if n not in mapping]
+        changed = [n for n in mapping if n in old and old[n] != mapping[n]]
+        order = [n for n in old if n in mapping] + added
+        new_map = {n: mapping[n] for n in order}
+        sel = [n for n in old_sel if n in mapping]
+        for n in added:
+            if n not in sel:
+                sel.append(n)
+        if not sel:
+            sel = list(order)
+        libs_changed = (new_map != old) or (sel != old_sel)
+        cfg["libraries"] = new_map
+        cfg["selected_libs"] = sel
+        LAST_LIB_SYNC.update({"ts": time.time(), "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                              "added": added, "removed": removed, "changed": changed})
+        if libs_changed:
+            save_config(CONFIG_PATH, cfg)
+            log("同步飞牛影视库：共 %d 个%s%s%s%s" % (
+                len(mapping),
+                ("，新增：%s" % "、".join(added)) if added else "",
+                ("，移除：%s" % "、".join(removed)) if removed else "",
+                ("，目录变更：%s" % "、".join(changed)) if changed else "",
+                ("，勾选：%s" % "、".join(sel)) if sel != old_sel else ""))
+        else:
+            log("同步飞牛影视库：共 %d 个，无变化" % len(mapping))
+        msg = "已同步飞牛影视库：共 %d 个库" % len(mapping)
+        if added:
+            msg += "，新增 %s（已自动勾选）" % "、".join(added)
+        if removed:
+            msg += "，移除 %s" % "、".join(removed)
+        if changed and not (added or removed):
+            msg += "，目录变更 %s" % "、".join(changed)
+        if not (added or removed or changed):
+            msg += "（无变化）"
+        return {"ok": True, "msg": msg, "added": added, "removed": removed,
+                "changed": changed, "libraries": order, "selected_libs": sel}
 
 
 def fnos_discover(cfg, names, recent_days=None):
@@ -2411,6 +2485,11 @@ def process_tracked(path, cfg, cache, force):
 
 
 def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs=None, explicit_files=None):
+    if explicit_files is None:
+        try:
+            sync_fnos_libraries(cfg, reason="scan")
+        except Exception as e:
+            log("同步飞牛影视库异常: %s" % e)
     names, dirs = resolve_libs(cfg, libs)
     if explicit_files is not None:
         # 实时监控模式：只处理本次发现的新增/变更文件，不走全库枚举与飞牛 API
@@ -2507,12 +2586,25 @@ def watch_loop(cfg, cache):
     last_dirs = None
     snap = {}
     pending = {}
+    last_lib_sync = time.time()
     WATCH_STATE.update({"active": True, "files": 0, "pending": 0, "dirs": 0, "last_event": ""})
     log("实时监控模式已启动：每 %.1f 秒检查所选影视库的新增/变化文件" % poll)
     try:
         while cfg.get("service_enabled", True) and normalize_scan_mode(cfg.get("scan_mode")) == "realtime":
             names, dirs = resolve_libs(cfg, None)
             dirs = tuple(os.path.abspath(d) for d in dirs if os.path.isdir(d))
+            # 实时监控期间每 5 分钟同步一次飞牛影视库，新建的库会自动加入监听并补扫
+            if time.time() - last_lib_sync >= 300:
+                last_lib_sync = time.time()
+                try:
+                    synced = sync_fnos_libraries(cfg, reason="watch")
+                except Exception as e:
+                    synced = {"ok": False, "msg": "同步影视库异常: %s" % e}
+                if synced.get("added") or synced.get("changed") or synced.get("removed"):
+                    log("实时监控：影视库发生变化，补扫一轮后重建监听基线")
+                    run_scan(cfg, cache, recent_days=cfg.get("recent_days", 7))
+                    last_dirs = None
+                    continue
             if dirs != last_dirs:
                 last_dirs = dirs
                 snap = _video_snapshot(dirs)
@@ -2798,6 +2890,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <button class="dl-btn" onclick="start(false)">下载所选库（增量·近7天）</button>
 <button class="dl-btn" onclick="start(true)">下载所选库（全量）</button>
 <button class="secondary" onclick="saveLibs()">保存设置</button>
+<button class="secondary" onclick="syncLibs()">同步飞牛影视库</button>
 <button class="secondary" onclick="selectAll(true)">全选</button>
 <button class="secondary" onclick="selectAll(false)">清空</button>
 <label style="font-size:13px;margin-left:6px"><input type="checkbox" id="force" style="width:14px"> 强制重新下载</label>
@@ -2846,7 +2939,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <div class="card tasks-card"><h2>任务队列与已完成</h2>
 <div class="lists">
 <div><div class="listcol-title"><span class="dot blue"></span>待处理队列 <span id="qCount" class="tag">0</span></div><div id="queueList" class="listbox"></div></div>
-<div><div class="listcol-title"><span class="dot green"></span>已完成（点击剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
+<div><div class="listcol-title"><span class="dot green"></span>已完成（按影视库分组 · 点剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
 </div></div>
 
 <script>
@@ -2943,12 +3036,15 @@ function renderDone(d){
   const st=el.scrollTop;
   const gs=d.done_groups||[];
   if(!gs.length){el.innerHTML='<div class="empty">暂无已完成记录</div>';return;}
-  const ORDER=['电影','电视剧','综艺','动漫','其他'];
-  const cats={};
-  gs.forEach(g=>{const c=ORDER.includes(g.category)?g.category:'其他';(cats[c]=cats[c]||[]).push(g);});
+  // 按影视库分组：先按当前飞牛影视库顺序，历史记录里已不存在的旧库排在后面
+  const libs=[], cats={};
+  const put=(name,g)=>{if(!cats[name]){cats[name]=[];libs.push(name);}cats[name].push(g);};
+  const known=(d.libraries||[]).map(x=>x.name);
+  known.forEach(n=>{gs.forEach(g=>{const ln=g.lib||'未归类';if(ln===n)put(ln,g);});});
+  gs.forEach(g=>{const ln=g.lib||'未归类';if(!cats[ln])put(ln,g);});
   let html='';
-  ORDER.forEach(cat=>{
-    const list=cats[cat];if(!list||!list.length)return;
+  libs.forEach(lib=>{
+    const list=cats[lib];
     let inner='';
     list.forEach(g=>{
       if(!g.has_ep){
@@ -2966,9 +3062,9 @@ function renderDone(d){
         '<div class="eps">'+eps+'</div></div>';
     });
     const epsTotal=list.reduce((a,g)=>a+g.total,0), cmt=list.reduce((a,g)=>a+g.comments,0);
-    const collapsed=closedCats.has(cat);
-    html+='<div class="cat'+(collapsed?' collapsed':'')+'" data-cat="'+esc(cat)+'">'+
-      '<div class="cathead" data-cat="'+esc(cat)+'"><span class="caret">▶</span><span class="catname">'+esc(cat)+'</span>'+
+    const collapsed=closedCats.has(lib);
+    html+='<div class="cat'+(collapsed?' collapsed':'')+'" data-cat="'+esc(lib)+'">'+
+      '<div class="cathead" data-cat="'+esc(lib)+'"><span class="caret">▶</span><span class="catname">'+esc(lib)+'</span>'+
       '<span class="catcount">'+list.length+' 部</span><span class="catmeta">'+epsTotal+' 集 · '+cmt+' 条</span></div>'+
       '<div class="catbody">'+inner+'</div></div>';
   });
@@ -2989,6 +3085,10 @@ function saveWorkers(){
     body:JSON.stringify({workers:w})})
   .then(r=>r.json()).then(d=>{feedback(workersMsg,d.msg,d.ok);refresh();});
 }
+function syncLibs(){feedback(libMsg,'正在同步飞牛影视库…',true);
+  fetch('/api/sync_libs',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})
+  .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();})
+  .catch(e=>feedback(libMsg,'同步失败：'+e,false));}
 function saveLibs(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({selected_libs:chosen(),workers:Math.max(1,Math.min(10,parseInt(workers.value,10)||3))})})
   .then(r=>r.json()).then(d=>{feedback(libMsg,d.msg,d.ok);refresh();});}
@@ -3126,6 +3226,10 @@ refresh();setInterval(refresh,4000);
                 self._send(json.dumps({"ok": True, "msg": msg, "items": total, "files": len(all_files),
                                        "recent": len(recent_files or [])},
                                       ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            if self.path == "/api/sync_libs":
+                res = sync_fnos_libraries(cfg, force=True, reason="manual")
+                self._send(json.dumps(res, ensure_ascii=False), "application/json; charset=utf-8")
                 return
             if not cfg.get("service_enabled", True) and self.path in ("/api/scan", "/api/fetch"):
                 self._send("服务已暂停，请先在顶部开启服务", "text/plain; charset=utf-8")
