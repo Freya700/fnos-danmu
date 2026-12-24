@@ -56,12 +56,30 @@ TASK_DONE = OrderedDict()      # 已完成记录：文件绝对路径 -> 记录�
 TASK_DONE_MAX = 8000           # 最多保留的不同视频数（覆盖整个媒体库）
 
 
+def done_list():
+    with TASK_LOCK:
+        return list(TASK_DONE.values())
+
+
+def fmt_done_time(ts):
+    """把 epoch 秒格式化为本地时间（当年省略年份），用于「已完成」显示下载成功时间"""
+    try:
+        ts = float(ts)
+    except (TypeError, ValueError):
+        return str(ts or "")
+    if ts <= 0:
+        return ""
+    lt = time.localtime(ts)
+    if lt.tm_year == time.localtime().tm_year:
+        return time.strftime("%m-%d %H:%M", lt)
+    return time.strftime("%Y-%m-%d %H:%M", lt)
+
+
 def record_done(key, rec, keep_ok=False):
-    """写入一条已完成记录（去重）。keep_ok=True 时若已有「新弹幕」记录则只刷新时间，避免被重新识别成「已有」"""
+    """写入一条已完成记录（去重）。keep_ok=True 时若已有「新弹幕」记录则保留原记录与成功时间，只移到最新位置"""
     with TASK_LOCK:
         prev = TASK_DONE.get(key)
         if keep_ok and prev and prev.get("status") == "ok":
-            prev["ts"] = rec.get("ts", prev.get("ts", ""))
             TASK_DONE.move_to_end(key)
             return
         TASK_DONE.pop(key, None)
@@ -70,9 +88,20 @@ def record_done(key, rec, keep_ok=False):
             TASK_DONE.popitem(last=False)
 
 
-def done_list():
-    with TASK_LOCK:
-        return list(TASK_DONE.values())
+def cache_uptodate(path, ent):
+    """判断缓存里该视频是否已处理完成且无需再次入队（文件未变化、弹幕文件仍在）"""
+    if not isinstance(ent, dict):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if ent.get("mtime") != st.st_mtime or ent.get("size") != st.st_size:
+        return False
+    if ent.get("miss"):
+        return time.time() - float(ent.get("ts") or 0) < 86400
+    ass = ent.get("ass")
+    return bool(ass and os.path.isfile(ass))
 META = {}
 META_TTL = 21600
 MAX_WORKERS = 10               # 并发下载数上限（1-10）
@@ -211,7 +240,7 @@ def classify_category(lib, names=None):
 
 
 def group_done(items):
-    """把已完成任务按 (影视库, 剧名) 分组，组内按集数倒序"""
+    """把已完成任务按 (影视库, 剧名) 分组；组内按集数倒序，组间按最近一次成功时间从近到远"""
     groups, order = {}, []
     for idx, t in enumerate(items):
         name = t.get("name", "")
@@ -230,16 +259,23 @@ def group_done(items):
         g = groups.get(key)
         if g is None:
             g = {"key": lib + "|" + series, "lib": lib, "series": series,
-                 "has_ep": False, "latest": idx, "episodes": []}
+                 "has_ep": False, "latest": idx, "latest_at": 0.0, "episodes": []}
             groups[key] = g
             order.append(key)
         g["latest"] = idx
         if ep_label:
             g["has_ep"] = True
+        try:
+            at = float(t.get("at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        if at > g["latest_at"]:
+            g["latest_at"] = at
         g["episodes"].append({
             "name": name, "ep": ep_label, "order": ep_order,
             "status": t.get("status", ""), "count": t.get("count", 0),
-            "source": t.get("source", ""), "ts": t.get("ts", ""),
+            "source": t.get("source", ""), "at": at,
+            "ts": str(t.get("ts") or (fmt_done_time(at) if at else "")),
         })
     out = []
     for key in order:
@@ -248,17 +284,20 @@ def group_done(items):
         if any(e["order"] is not None for e in eps):
             eps.sort(key=lambda e: (e["order"] is None, -(e["order"] or 0), e["name"]))
         else:
-            eps.reverse()
+            eps.sort(key=lambda e: (-(e.get("at") or 0), e["name"]))
+        latest = max((e for e in eps if e.get("ts")), key=lambda e: e.get("at") or 0, default=None)
         out.append({
             "key": g["key"], "lib": g["lib"], "series": g["series"],
             "category": classify_category(g["lib"], [e.get("name", "") for e in eps]),
             "has_ep": g["has_ep"], "latest": g["latest"],
+            "latest_at": g["latest_at"],
+            "latest_time": (latest or {}).get("ts", ""),
             "total": len(eps),
             "ok": sum(1 for e in eps if e["status"] in ("ok", "exists")),
             "comments": sum(e.get("count", 0) for e in eps),
             "episodes": eps,
         })
-    out.sort(key=lambda g: -g["latest"])
+    out.sort(key=lambda g: (-(g.get("latest_at") or 0), -g.get("latest", 0)))
     return out
 
 
@@ -2522,17 +2561,22 @@ def restore_done(cache, cfg):
             continue
         if v.get("miss"):
             status, count, src = "miss", 0, ""
+            at = float(ts)
         elif v.get("ass") and os.path.isfile(v["ass"]):
             status = "exists" if v.get("source") == "existing" else "ok"
             count, src = int(v.get("count", 0) or 0), v.get("source", "")
+            try:
+                at = os.path.getmtime(v["ass"])   # 弹幕文件写入时间 = 下载成功时间
+            except OSError:
+                at = float(ts)
         else:
             continue
         name = os.path.basename(k)
         series, ep_label, _ = split_episode(name)
-        rows.append((ts, os.path.abspath(k), {
+        rows.append((at, os.path.abspath(k), {
             "name": name, "lib": lib_name_for(k, cfg), "series": series, "ep": ep_label,
             "status": status, "count": count, "source": src,
-            "ts": time.strftime("%H:%M:%S", time.localtime(ts)),
+            "at": at, "ts": fmt_done_time(at),
         }))
     rows.sort(key=lambda x: x[0])
     with TASK_LOCK:
@@ -2553,20 +2597,35 @@ def process_tracked(path, cfg, cache, force):
                     break
         try:
             status, count = process_video(path, cfg, cache, force)
-            src = (cache.get(os.path.abspath(path)) or {}).get("source", "")
+            with CACHE_LOCK:
+                ent = dict(cache.get(os.path.abspath(path)) or {})
+            src = ent.get("source", "")
         except Exception as e:
             log("  任务异常 %s: %s" % (os.path.basename(path), e))
-            status, count, src = "miss", 0, str(e)[:80]
+            status, count, src, ent = "miss", 0, str(e)[:80], {}
         name = os.path.basename(path)
         series, ep_label, _ = split_episode(name)
         with TASK_LOCK:
             TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["file"] != path]
         if status != "skip":
+            # 下载成功时间：优先取 ASS 弹幕文件的写入时间（下载/生成时刻），没有则取本次处理时间
+            ass_file = str(ent.get("ass") or "")
+            at = 0.0
+            if status in ("ok", "exists") and ass_file and os.path.isfile(ass_file):
+                try:
+                    at = os.path.getmtime(ass_file)
+                except OSError:
+                    at = 0.0
+            if not at:
+                try:
+                    at = float(ent.get("ts") or time.time())
+                except (TypeError, ValueError):
+                    at = time.time()
             record_done(os.path.abspath(path), {
                 "name": name, "lib": lib_name_for(path, cfg),
                 "series": series, "ep": ep_label,
                 "status": status, "count": count, "source": src,
-                "ts": time.strftime("%H:%M:%S"),
+                "at": at, "ts": fmt_done_time(at),
             }, keep_ok=(status == "exists"))
         return status, count
     finally:
@@ -2607,7 +2666,19 @@ def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs
                 api_err, len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
         LAST_DISCOVER.update({"ts": time.time(), "mode": "fnos_api+local" if api_ok else "local",
                               "api": api_ok, "api_files": len(api_paths or []), "queued": len(videos),
-                              "recent_days": recent_days})
+                              "up_to_date": 0, "recent_days": recent_days})
+        if not force:
+            # 已处理过且文件未变化（缓存完成 + 弹幕文件仍在）的视频不再入队，避免定时扫描时队列刷出一大堆任务
+            with CACHE_LOCK:
+                old_snap = {os.path.abspath(p): cache.get(os.path.abspath(p)) for p in videos}
+            todo = [p for p in videos if not cache_uptodate(p, old_snap.get(os.path.abspath(p)))]
+            up_to_date = len(videos) - len(todo)
+            if up_to_date:
+                log("其中 %d 个已是最新（已处理且文件未变化），无需重复处理；实际待处理 %d 个" % (
+                    up_to_date, len(todo)))
+            videos = todo
+            LAST_DISCOVER["up_to_date"] = up_to_date
+            LAST_DISCOVER["queued"] = len(videos)
     if limit:
         videos = videos[:limit]
     with TASK_LOCK:
@@ -2915,6 +2986,10 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .eprow .st{flex-shrink:0;margin-right:0}
 .epname{font-weight:600;color:#374151;white-space:nowrap}
 .epmeta{color:#6b7280;font-size:11px;flex-shrink:0}
+.doneitem{display:flex;align-items:center;gap:6px}
+.dname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dcount{color:#6b7280;font-size:11px;flex-shrink:0}
+.rowtime{margin-left:auto;color:#94a3b8;font-size:11px;flex-shrink:0;white-space:nowrap}
 /* ---------- UI v2 ---------- */
 body{max-width:1280px;margin:0 auto;padding:28px 24px 48px;font-size:13.5px;line-height:1.5;color:#1e293b;background:radial-gradient(1100px 460px at 8% -12%,#dbeafe 0,transparent 60%),radial-gradient(900px 420px at 100% -4%,#e6e2ff 0,transparent 55%),#f3f6fb}
 .hero{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 16px}
@@ -3322,7 +3397,7 @@ function renderDone(d){
     list.forEach(g=>{
       if(!g.has_ep){
         const e=(g.episodes||[])[0]||{};
-        inner+='<div class="taskrow" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+esc(e.name||g.series)+(e.count?' <span style="color:#6b7280">('+e.count+'条)</span>':'')+'</div>';
+        inner+='<div class="taskrow doneitem" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+'<span class="dname">'+esc(e.name||g.series)+'</span>'+(e.count?'<span class="dcount">'+e.count+'条</span>':'')+'<span class="rowtime">'+esc(e.ts||'')+'</span></div>';
         return;
       }
       const open=openGroups.has(g.key);
@@ -3331,7 +3406,7 @@ function renderDone(d){
       inner+='<div class="grp'+(open?' open':'')+'" data-key="'+esc(g.key)+'">'+
         '<div class="grphead" data-key="'+esc(g.key)+'"><span class="caret">▶</span>'+badge+
         '<span class="grpname">'+esc(g.series)+'</span>'+
-        '<span class="grpmeta">'+g.total+' 集 · '+g.comments+' 条</span></div>'+
+        '<span class="grpmeta">'+g.total+' 集 · '+g.comments+' 条'+(g.latest_time?' · '+esc(g.latest_time):'')+'</span></div>'+
         '<div class="eps">'+eps+'</div></div>';
     });
     const epsTotal=list.reduce((a,g)=>a+g.total,0), cmt=list.reduce((a,g)=>a+g.comments,0);
