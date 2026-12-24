@@ -11,13 +11,14 @@ services:
     volumes:
       # 配置持久化目录：首次启动会自动生成 ./config/config.json（保存飞牛账号、影视库映射、进度缓存与日志）
       - ./config:/config
-      # 媒体目录（必须可写：弹幕会以 *_danmu].ass 生成在视频同目录）
-      # 把左边改成这台设备上真实的媒体根目录；右边保持 /vol2/1000/media 即可（飞牛同步来的路径就是它）
-      # 如果这台设备的挂载路径和飞牛不同，也可以先按下面挂进来，再在网页 ② 每个影视库下方点「选择目录」点选实际文件夹
-      - /vol2/1000/media:/vol2/1000/media
-      # 媒体分散在多块盘时可继续追加挂载（任意容器内路径，随后在网页里逐库选择即可）：
-      # - /vol1/1000/media:/vol1/1000/media
-      # - /mnt/movie2:/mnt/movie2
+      # 媒体目录（必须可写：弹幕会以 *]_danmu.ass 生成在视频同目录）
+      # 格式：宿主机真实媒体根目录 : 容器内固定 /media
+      # 把左边改成这台设备上真实的媒体根目录即可，右边保持 /media 不用动；
+      # 飞牛 API 返回的宿主机路径（如 /vol2/1000/media/...）会按 config.json 的 path_map 自动换算成 /media/...
+      - /vol2/1000/media:/media
+      # 媒体分散在多块盘时可继续追加挂载（容器内用 /media2、/media3...，随后在网页 ② 每个影视库下方点「选择目录」点选对应文件夹）：
+      # - /vol1/1000/media:/media2
+      # - /mnt/movie2:/media3
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8099/api/status >/dev/null || exit 1"]
       interval: 60s

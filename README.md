@@ -27,7 +27,7 @@
 git clone https://github.com/Freya700/fnos-danmu.git
 cd fnos-danmu
 
-# 按实际路径修改 docker-compose.yml 里的媒体目录挂载（左侧宿主机路径 : 右侧容器内路径）
+# 按实际路径修改 docker-compose.yml 里媒体目录挂载的左侧（宿主机真实路径），右侧固定为容器内 /media
 # 首次启动会自动生成 ./config/config.json（保存飞牛/弹弹play 凭证，权限 600，请勿提交到 git）
 docker compose up -d --build
 
@@ -37,8 +37,8 @@ docker compose logs -f --tail 100
 ```
 
 > **在别的设备上部署**：只需拷贝仓库目录（或 `git clone` + 本 `docker-compose.yml`），改好媒体目录挂载后执行 `docker compose up -d --build`，然后打开 `http://<设备IP>:8099`：
-> 1) ① 填入飞牛影视地址、账号密码并登录读取媒体库；
-> 2) 若这台设备上媒体实际路径与飞牛上的不一致，在 ② 每个影视库下方点「选择目录」选中本机实际文件夹（自定义目录保存在 `lib_override`，同步影视库不会覆盖）；
+> 1) ① 填入飞牛影视地址、账号密码并登录读取媒体库（容器内统一使用 `/media`，飞牛 API 返回的宿主机路径会按 `path_map` 自动换算，无需手改路径）；
+> 2) 若飞牛返回的目录名与本机挂载内的目录名对不上，可在 ② 每个影视库下方点「选择目录」选中本机实际文件夹（自定义目录保存在 `lib_override`，同步影视库不会覆盖）；
 > 3) 按需在「本地扫盘设置」选择定时扫描间隔或实时监控。
 > 媒体挂载必须**可写**（弹幕 `*_danmu].ass` 要写到视频同目录）；修改 compose 后重新 `docker compose up -d` 即可，配置和缓存都在 `./config` 里不会丢。
 
@@ -51,7 +51,7 @@ mkdir -p ./config && cp config.json ./config/config.json
 docker run -d --name fnos-danmu --restart unless-stopped \
   -p 8099:8099 \
   -v "$(pwd)/config:/config" \
-  -v /vol2/1000/media:/vol2/1000/media \
+  -v /vol2/1000/media:/media \
   -e TZ=Asia/Shanghai \
   fnos-danmu:latest
 ```
@@ -80,7 +80,7 @@ python danmu_service.py --scan --force
 python danmu_service.py --scan --lib 电影 --lib 动漫
 
 # 处理单个视频 / 手动下载片名
-python danmu_service.py --file "/vol2/1000/media/movie/xxx.mkv"
+python danmu_service.py --file "/media/movie/xxx.mkv"
 python danmu_service.py --title 武林外传 --ep 1 --out ./test.ass
 
 # 生成后按新样式重排已有弹幕
@@ -94,7 +94,8 @@ python danmu_service.py --daemon --interval 21600 --web 0.0.0.0:8099
 
 | 字段 | 说明 |
 | --- | --- |
-| `media_dirs` | 媒体根目录（容器内路径，需通过 `-v` 挂载） |
+| `media_dirs` | 媒体根目录（容器内路径，默认 `/media`，由 compose 的 `宿主机路径:/media` 挂载进来） |
+| `path_map` | 飞牛宿主机路径前缀 → 容器内路径前缀映射（默认 `{"/vol2/1000/media": "/media"}`）：飞牛 API 返回的 `file_path` 与影视库目录会按它换算成容器内路径；宿主机路径不是 `/vol2/1000/media` 时会按同名库目录自动推导，也可手动补充 |
 | `libraries` | 影视库名称 → 当前生效的本地目录映射（= 自定义目录或飞牛原始目录） |
 | `lib_fnos` | 各影视库在飞牛上的原始目录（同步飞牛时更新） |
 | `lib_override` | 各影视库自定义的本地目录（按设备设置，优先于飞牛目录；留空则使用飞牛目录） |

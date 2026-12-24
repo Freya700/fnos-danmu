@@ -1,9 +1,12 @@
 {
-  "media_dirs": ["/vol2/1000/media"],
+  "media_dirs": ["/media"],
   "libraries": {
-    "电影": "/vol2/1000/media/movie",
-    "电视剧": "/vol2/1000/media/tv series",
-    "动漫": "/vol2/1000/media/animation"
+    "电影": "/media/movie",
+    "电视剧": "/media/tv series",
+    "动漫": "/media/animation"
+  },
+  "path_map": {
+    "/vol2/1000/media": "/media"
   },
   "selected_libs": ["电影", "电视剧", "动漫"],
   "cache_file": "/config/cache.json",

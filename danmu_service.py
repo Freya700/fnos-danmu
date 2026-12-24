@@ -8,7 +8,7 @@
 
 用法示例：
   python danmu_service.py --scan --limit 20
-  python danmu_service.py --file "/vol2/1000/media/download/animation/仙逆.S01E172.mp4"
+  python danmu_service.py --file "/media/download/animation/仙逆.S01E172.mp4"
   python danmu_service.py --title 武林外传 --ep 1 --out ./test.ass
   python danmu_service.py --daemon --interval 3600 --web 0.0.0.0:8099
 """
@@ -23,6 +23,7 @@ import html
 import http.server
 import json
 import os
+import posixpath
 import random
 import re
 import subprocess
@@ -406,7 +407,68 @@ def fnos_call(base, method, path, body=None, token=None, timeout=12):
     return j, ""
 
 
-def fnos_connect(base, username, password):
+def fnos_path_to_local(cfg, p):
+    """把飞牛 API 返回的宿主机绝对路径换算成容器内路径：
+    原路径在容器里存在则原样使用；否则按 cfg['path_map'] 做前缀替换
+    （如 {"/vol2/1000/media": "/media"}，即宿主机媒体目录映射到容器内 /media）"""
+    p = str(p or "").strip()
+    if not p:
+        return p
+    np = posixpath.normpath(p)
+    if os.path.exists(np):
+        return np
+    pm = (cfg or {}).get("path_map")
+    if isinstance(pm, dict):
+        pairs = []
+        for k, v in pm.items():
+            sk, dv = str(k or "").strip().rstrip("/"), str(v or "").strip().rstrip("/")
+            if sk and dv:
+                pairs.append((sk, dv))
+        for src, dst in sorted(pairs, key=lambda kv: len(kv[0]), reverse=True):
+            if np == src:
+                return dst
+            if np.startswith(src + "/"):
+                return posixpath.normpath(dst + np[len(src):])
+    return np
+
+
+def learn_path_map(cfg, raw):
+    """根据已配置且真实存在的容器内库目录，推导飞牛宿主机路径前缀映射并写入 cfg['path_map']。
+    例：飞牛返回 /vol1/1000/media/movie，而本地库目录 /media/movie 存在（同为 movie）→ 记录 /vol1/1000/media -> /media。"""
+    if not isinstance(raw, dict):
+        return False
+    libs = cfg.get("libraries") if isinstance(cfg.get("libraries"), dict) else {}
+    by_base = {}
+    for d in list(libs.values()):
+        d = str(d or "").rstrip("/")
+        if d and os.path.isdir(d):
+            by_base.setdefault(posixpath.basename(d), d)
+    pm = cfg.get("path_map")
+    if not isinstance(pm, dict):
+        pm = {}
+    added = False
+    for name, rd in raw.items():
+        rd = str(rd or "").rstrip("/")
+        if not rd or os.path.exists(rd):
+            continue
+        if fnos_path_to_local(cfg, rd) != posixpath.normpath(rd):
+            continue    # 已有映射
+        ld = str(libs.get(name) or "").rstrip("/")
+        if not (ld and os.path.isdir(ld)):
+            ld = by_base.get(posixpath.basename(rd), "")
+        if not ld or posixpath.basename(ld) != posixpath.basename(rd):
+            continue
+        src_p, dst_p = posixpath.dirname(rd), posixpath.dirname(ld)
+        if src_p and src_p != "/" and dst_p:
+            if src_p not in pm:
+                pm[src_p] = dst_p
+                added = True
+    if added:
+        cfg["path_map"] = pm
+    return added
+
+
+def fnos_connect(base, username, password, cfg=None):
     """验证飞牛账号密码并读取媒体库映射；返回 (ok, msg, libraries, token)"""
     j, err = fnos_call(base, "POST", "/v/api/v1/login",
                        body={"username": username, "password": password})
@@ -431,10 +493,15 @@ def fnos_connect(base, username, password):
             mapping[name] = str(dirs[0]).rstrip("/")
     if not mapping:
         return False, "登录成功，但该账号下没有可用媒体库", {}, token
+    if cfg is not None:
+        raw = dict(mapping)
+        if learn_path_map(cfg, raw):
+            log("已推导飞牛路径映射：%s" % "、".join("%s -> %s" % kv for kv in cfg.get("path_map", {}).items()))
+        mapping = {n: fnos_path_to_local(cfg, d) for n, d in raw.items()}
     missing = [d for d in mapping.values() if not os.path.isdir(d)]
     msg = "登录成功，已读取 %d 个影视库：%s" % (len(mapping), "、".join(mapping.keys()))
     if missing:
-        msg += "（注意：未找到挂载目录，请在 Docker 中把飞牛媒体目录挂载到相同路径）"
+        msg += "（注意：容器内未找到媒体目录，请把宿主机媒体目录挂载到容器内 /media，或在 config.json 的 path_map 配置映射）"
     return True, msg, mapping, token
 
 
@@ -453,7 +520,7 @@ def fnos_api_get(cfg, method, path, body=None):
         return j, ""
     pwd = fn.get("password") or ""
     if pwd:
-        ok, _msg, _mapping, new_token = fnos_connect(base, fn.get("username"), pwd)
+        ok, _msg, _mapping, new_token = fnos_connect(base, fn.get("username"), pwd, cfg=cfg)
         if ok and new_token:
             fn["token"] = new_token
             fn["connected"] = True
@@ -499,9 +566,11 @@ def sync_fnos_libraries(cfg, force=False, reason="auto"):
         LAST_LIB_SYNC["ts"] = time.time()
         if not j:
             return {"ok": False, "msg": "读取飞牛影视库失败：%s" % (err or "接口不可用")}
-        mapping = _parse_fnos_libs(j.get("data"))
-        if not mapping:
+        raw = _parse_fnos_libs(j.get("data"))
+        if not raw:
             return {"ok": False, "msg": "飞牛返回的影视库列表为空（可能接口暂不可用）"}
+        pm_changed = learn_path_map(cfg, raw)
+        mapping = {n: fnos_path_to_local(cfg, d) for n, d in raw.items()}
         old_libs = dict(cfg.get("libraries") or {})
         fnos_old = cfg.get("lib_fnos") if isinstance(cfg.get("lib_fnos"), dict) else dict(old_libs)
         ov_old = cfg.get("lib_override") if isinstance(cfg.get("lib_override"), dict) else {}
@@ -519,7 +588,7 @@ def sync_fnos_libraries(cfg, force=False, reason="auto"):
                 sel.append(n)
         if not sel:
             sel = list(order)
-        libs_changed = (new_eff != old_libs) or (new_fnos != fnos_old) or (sel != old_sel)
+        libs_changed = (new_eff != old_libs) or (new_fnos != fnos_old) or (sel != old_sel) or pm_changed
         cfg["libraries"] = new_eff
         cfg["lib_fnos"] = new_fnos
         cfg["lib_override"] = new_ov
@@ -584,7 +653,7 @@ def fnos_discover(cfg, names, recent_days=None):
         if not jf:
             continue
         for f in (jf.get("data") or []):
-            p = str(f.get("file_path") or "").strip()
+            p = fnos_path_to_local(cfg, str(f.get("file_path") or "").strip())
             if not p or os.path.splitext(p)[1].lower() not in VIDEO_EXT:
                 continue
             if not os.path.isfile(p):
@@ -3046,7 +3115,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
   <div class="modal">
     <div class="modal-head"><b>选择本地文件夹</b><span id="dirModalLib" class="tag"></span><button type="button" class="modal-x" onclick="closeDirPicker()">关闭</button></div>
     <div class="muted" style="margin:0">正在浏览弹幕服务所在设备（容器内）的文件系统，请选择已挂载的影视库本地目录；不同设备挂载路径不同时可在此单独指定。</div>
-    <div class="dirbar"><button type="button" class="mini" id="dirUpBtn">↑ 上一级</button><input id="dirPath" placeholder="/vol2/1000/media/animation"><button type="button" class="mini" id="dirGoBtn">进入</button></div>
+    <div class="dirbar"><button type="button" class="mini" id="dirUpBtn">↑ 上一级</button><input id="dirPath" placeholder="/media/animation"><button type="button" class="mini" id="dirGoBtn">进入</button></div>
     <div id="dirQuick" class="dirquick"></div>
     <div id="dirList" class="dirlist"></div>
     <div class="modalfoot"><span id="dirCur" class="dircur"></span><button type="button" class="modal-x" onclick="closeDirPicker()">取消</button><button type="button" class="primary" onclick="pickCurrentDir()">使用此文件夹</button></div>
@@ -3092,7 +3161,7 @@ function libCardHTML(x, sel){
   return '<div class="lib'+(x.custom?' custom':'')+'" data-name="'+esc(x.name)+'">'+
     '<label class="libtop"><input type="checkbox" value="'+esc(x.name)+'"'+(sel.includes(x.name)?' checked':'')+'><span class="libname">'+esc(x.name)+'</span>'+
     '<span class="libtag">自定义目录</span><span class="meta">'+x.videos+' 视频 / '+x.ass+' 弹幕</span></label>'+
-    '<div class="libdir"><input type="text" class="dirinp" value="'+esc(dir)+'" data-server="'+esc(dir)+'" data-fnos="'+esc(fn)+'" placeholder="本地目录（如 /vol2/1000/media/animation）" title="当前本地目录：'+esc(dir)+'">'+
+    '<div class="libdir"><input type="text" class="dirinp" value="'+esc(dir)+'" data-server="'+esc(dir)+'" data-fnos="'+esc(fn)+'" placeholder="本地目录（如 /media/animation）" title="当前本地目录：'+esc(dir)+'">'+
     '<button type="button" class="mini" data-act="pick">选择目录</button>'+
     '<button type="button" class="mini ghost" data-act="reset" title="恢复为该影视库在飞牛上的原始目录">用飞牛目录</button></div></div>';
 }
@@ -3364,7 +3433,7 @@ refresh();setInterval(refresh,4000);
                     self._send(json.dumps({"ok": False, "msg": "请填写完整的飞牛地址、账号和密码"},
                                           ensure_ascii=False), "application/json; charset=utf-8")
                     return
-                ok, msg, mapping, token = fnos_connect(base, user, pwd)
+                ok, msg, mapping, token = fnos_connect(base, user, pwd, cfg=cfg)
                 fn = cfg.setdefault("fnos", {})
                 fn.update({"base": base, "username": user, "password": pwd, "connected": ok})
                 if ok:
@@ -3395,7 +3464,7 @@ refresh();setInterval(refresh,4000);
                 if not base.startswith(("http://", "https://")):
                     base = "http://" + base
                 if not fn.get("token") or fn.get("base") != base or fn.get("username") != user or fn.get("password") != pwd:
-                    ok, msg, _mapping, token = fnos_connect(base, user, pwd)
+                    ok, msg, _mapping, token = fnos_connect(base, user, pwd, cfg=cfg)
                     if not ok:
                         self._send(json.dumps({"ok": False, "msg": "登录失败：%s" % msg},
                                               ensure_ascii=False), "application/json; charset=utf-8")
