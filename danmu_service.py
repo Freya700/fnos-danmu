@@ -887,9 +887,19 @@ def fetch_tencent(meta, cfg):
     for sc, cid, title, type_name, year in tencent_candidates(meta):
         if sc < 0.5:
             continue
+        # 校验候选是否为该剧集的官方条目：片名需与查询名基本一致且去掉“年番/第X季/正在更新中”等后缀；
+        # 排除同名/近似的搬运号合集或其他番（如 牧神记 ≠ 妖神记、凡人修仙传 ≠ 沙雕动画/专栏合集）
+        ct = re.sub(r"[《》【】\[\]\s]", "", title or "")
+        ct = re.sub(r"(?:动漫|动画|年番|第[一二三四五六七八九十\d]+季|正在更新中|全集)+$", "", ct).strip()
+        if similarity(meta["title"], ct) < 0.85:
+            continue
         eps = tencent_episodes(cid)
         if not eps:
             continue
+        if not meta.get("is_movie") and len(eps) >= 3:
+            numlike = sum(1 for e in eps if re.fullmatch(r"\s*(?:第\s*)?\d+\s*(?:集|话)?\s*", str(e.get("title") or "")))
+            if numlike < len(eps) * 0.6:
+                continue
         ep_map, pick = {}, None
         for i, e in enumerate(eps, 1):
             m = re.search(r"(\d+)", str(e.get("title") or ""))
@@ -921,6 +931,94 @@ def fetch_tencent(meta, cfg):
 
 
 # ---------------------------------------------------------------- B 站 ----
+
+def bilibili_bangumi_lookup(meta):
+    """B站搜索中的番剧/国创/电影季（search/all/v2 的 media_bangumi/media_ft 块），返回按相似度排序的 (score, season_id, title, type, eps)"""
+    title = meta["title"]
+    mk = "bili_season:" + title
+    cached = META.get(mk)
+    if cached and time.time() - cached.get("ts", 0) < META_TTL:
+        return cached.get("seasons") or []
+    try:
+        d = http_json("https://api.bilibili.com/x/web-interface/search/all/v2?" +
+                      urllib.parse.urlencode({"keyword": title}))
+    except Exception:
+        return []
+    cands = []
+    for block in (d.get("data", {}).get("result") or []):
+        rt = block.get("result_type")
+        if rt not in ("media_bangumi", "media_ft"):
+            continue
+        for x in (block.get("data") or []):
+            sid = x.get("season_id")
+            if not sid:
+                continue
+            t = html.unescape(re.sub(r"<[^>]+>", "", str(x.get("title") or ""))).strip()
+            stype = str(x.get("season_type_name") or "")
+            sc = similarity(title, t)
+            cands.append((sc, int(sid), t, stype, int(x.get("ep_size") or 0)))
+    cands.sort(key=lambda z: -z[0])
+    seasons = [c for c in cands if c[0] >= 0.6][:4]
+    META[mk] = {"ts": time.time(), "seasons": seasons}
+    return seasons
+
+
+def bilibili_bangumi_episode(meta):
+    """在匹配到的 B站官方季里按集数定位正片（排除几十秒的预告），返回 (season_id, season_title, ep)"""
+    ep = meta.get("episode")
+    for sc, sid, stitle, stype, total in bilibili_bangumi_lookup(meta):
+        if meta.get("is_movie") and stype and "电影" not in stype:
+            continue
+        if not meta.get("is_movie") and stype == "电影":
+            continue
+        mk2 = "bili_eps:%d" % sid
+        cached = META.get(mk2)
+        if not cached or time.time() - cached.get("ts", 0) > META_TTL:
+            try:
+                d = http_json("https://api.bilibili.com/pgc/view/web/season?season_id=%s" % sid,
+                              referer="https://www.bilibili.com/")
+            except Exception:
+                continue
+            eps = ((d.get("result") or {}).get("episodes") or [])
+            slim = []
+            for e in eps:
+                cid = e.get("cid")
+                if not cid:
+                    continue
+                try:
+                    dur = int(e.get("duration") or 0)
+                except (TypeError, ValueError):
+                    dur = 0
+                slim.append({"title": str(e.get("title") or "").strip(),
+                             "long": str(e.get("long_title") or "").strip(),
+                             "cid": str(cid), "dur": dur,
+                             "badge": str(e.get("badge") or ""),
+                             "bvid": str(e.get("bvid") or "")})
+            cached = {"ts": time.time(), "eps": slim}
+            META[mk2] = cached
+        eps = cached.get("eps") or []
+        if not eps:
+            continue
+        if meta.get("is_movie"):
+            pick = max(eps, key=lambda e: e["dur"])
+            if pick["dur"] >= 180000:
+                return sid, stitle, pick
+            continue
+        if ep is None:
+            continue
+        same = [e for e in eps if e["title"] == str(ep)]
+        if not same:
+            main = [e for e in eps if e["badge"] != "预告" and e["dur"] >= 180000]
+            if 1 <= ep <= len(main):
+                same = [main[ep - 1]]
+        if not same:
+            continue
+        pick = max(same, key=lambda e: e["dur"])
+        if pick["dur"] < 180000:
+            continue
+        return sid, stitle, pick
+    return None
+
 
 def bilibili_candidates(meta):
     title, ep = meta["title"], meta["episode"]
@@ -962,7 +1060,12 @@ def bilibili_danmu(bvid, delay=0.3):
     cid = data.get("cid")
     if not cid:
         return []
-    xml = http_bytes("https://api.bilibili.com/x/v1/dm/list.so?oid=%s" % cid).decode("utf-8", "replace")
+    return bilibili_danmu_cid(cid, delay=delay)
+
+
+def bilibili_danmu_cid(cid, delay=0.3):
+    xml = http_bytes("https://api.bilibili.com/x/v1/dm/list.so?oid=%s" % cid,
+                     referer="https://www.bilibili.com/").decode("utf-8", "replace")
     comments = []
     for m in re.finditer(r'<d p="([^"]+)">(.*?)</d>', xml, re.S):
         parts = m.group(1).split(",")
@@ -992,6 +1095,18 @@ def fetch_bilibili(meta, cfg):
     cached = META.get(mk)
     if cached and time.time() - cached < 1800:
         return [], ""
+    # 1) 优先匹配 B站官方番剧/国创季的正片（如 牧神记、凡人修仙传 等独播/同步年番）
+    hit = bilibili_bangumi_episode(meta)
+    if hit:
+        sid, stitle, e = hit
+        comments = bilibili_danmu_cid(e["cid"], delay=min(delay, 0.2))
+        if len(comments) >= cfg.get("min_comments", 10):
+            log("  B站番剧命中: %s 第%s集 (%s, %d 条)" % (
+                stitle, meta.get("episode") if meta.get("episode") is not None else "电影",
+                e.get("bvid") or e["cid"], len(comments)))
+            return comments, "bilibili:%s" % (e.get("bvid") or e["cid"])
+        time.sleep(delay)
+    # 2) 普通投稿视频搜索兜底
     for sc, bvid, title, dur in bilibili_candidates(meta):
         if sc < 0.22 or not bvid:
             continue
