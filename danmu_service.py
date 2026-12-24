@@ -1468,29 +1468,48 @@ def _lane_count(max_lines, res_y, area, size, margin=28):
     return max(1, min(48, int(max_lines), fit))
 
 
-def lane_positions(count, res_y, margin=28, area="full"):
-    """在所选显示区域（全屏/半屏/三分之一屏）内均分 count 条滚动轨道（顶部对齐）"""
-    ratio = AREA_RATIOS.get(normalize_area(area), 1.0)
-    region_h = res_y * ratio
-    count = max(1, min(48, int(count)))
-    if count == 1:
-        return [int(margin)]
-    step = max(18.0, (region_h - margin) / float(count))
-    return [int(round(margin + i * step)) for i in range(count)]
-
-
-def area_layout(res_y, area, size, margin=28):
-    """按显示区域(全屏/半屏/1/3屏)与字号自动计算轨道数与 y 坐标，避免重叠和裁切。
-    返回 (轨道数, y 坐标列表, 区域高度)。"""
+def ass_layout(res_y, area, size, top_lines=3, bottom_lines=3, margin=28):
+    """按显示区域(全屏/半屏/1/3屏)与字号划分互不重叠的行：
+    top = 顶部固定弹幕专用行（最上方），scroll = 滚动弹幕行（中间，占多数），
+    bottom = 底部固定弹幕专用行（最下方，由下往上堆叠）。
+    返回 dict(line_h, region_h, fit, scroll, top, bottom)。"""
     ratio = AREA_RATIOS.get(normalize_area(area), 1.0)
     line_h = max(18.0, float(size) * 1.35)
     region_h = res_y * ratio
     top = float(margin)
     span = max(0.0, region_h - 8.0 - line_h - top)
     fit = max(1, int(span // line_h) + 1)
-    n = max(1, min(48, fit))
-    step = span / (n - 1) if n > 1 else 0.0
-    return n, [int(round(top + i * step)) for i in range(n)], region_h
+    step = span / (fit - 1) if fit > 1 else 0.0
+    ys = [int(round(top + i * step)) for i in range(fit)]
+    # 小区域（全屏以下）优先把行留给滚动弹幕；只有行数富余时才给顶/底部固定弹幕留专用行
+    side = max(0, (fit - 2) // 4)
+    nt = min(max(0, int(top_lines)), side)
+    nb = min(max(0, int(bottom_lines)), side)
+    return {
+        "line_h": line_h, "region_h": region_h, "fit": fit,
+        "top": ys[:nt],
+        "scroll": ys[nt:fit - nb],
+        "bottom": list(reversed(ys[fit - nb:])) if nb else [],
+    }
+
+
+def text_width(text, size):
+    """估算弹幕实际像素宽度（中文全角按 1em、英文数字约 0.56em），用于防重叠排轨与滚动时长"""
+    w = 0.0
+    for ch in str(text):
+        o = ord(ch)
+        if o < 128:
+            if ch == " " or ch in "ilI.,:;'|!`":
+                w += 0.30
+            elif ch in "mwMW@":
+                w += 0.85
+            else:
+                w += 0.56
+        elif 0xFF61 <= o <= 0xFF9F:
+            w += 0.5
+        else:
+            w += 1.0
+    return max(40.0, w * size * 1.02 + 24.0)
 
 
 def scroll_duration(width, speed, res_x):
@@ -1504,17 +1523,19 @@ def build_ass(comments, cfg):
     size = max(16, int(a.get("font_size", 46)))
     dur = max(1.0, float(a.get("duration", 8.0)))
     speed = max(20.0, float(a.get("speed", 220.0)))
-    top_lines = max(1, int(a.get("top_lines", 3)))
-    bottom_lines = max(1, int(a.get("bottom_lines", 3)))
+    top_lines = max(0, int(a.get("top_lines", 3)))
+    bottom_lines = max(0, int(a.get("bottom_lines", 3)))
     res_x, res_y = 1920, 1080
     alpha_hex = ass_alpha(a)
     block = set(a.get("block_words") or [])
     max_comments = int(a.get("max_comments", 20000))
     area = normalize_area(a.get("area", "full"))
-    max_lines, ys, region_h = area_layout(res_y, area, size)
-    lane_free = [0.0] * max_lines
-    top_lane = [0.0] * top_lines
-    bottom_lane = [0.0] * bottom_lines
+    lay = ass_layout(res_y, area, size, top_lines, bottom_lines)
+    scroll_ys, top_ys, bottom_ys = lay["scroll"], lay["top"], lay["bottom"]
+    lane_free = [0.0] * len(scroll_ys)
+    top_free = [0.0] * len(top_ys)
+    bottom_free = [0.0] * len(bottom_ys)
+    gap_px = max(24.0, size * 0.6)
 
     comments = sorted(comments, key=lambda c: c["time"])
     if len(comments) > max_comments:
@@ -1532,9 +1553,9 @@ def build_ass(comments, cfg):
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Scroll,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
-        "Style: Top,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,20,1" % (font, size, alpha_hex, alpha_hex),
-        "Style: Bottom,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,2,10,10,20,1" % (font, size, alpha_hex, alpha_hex),
+        "Style: Scroll,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,7,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
+        "Style: Top,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
+        "Style: Bottom,%s,%d,&H%sFFFFFF,&H00FFFFFF,&H%s000000,&H80000000,0,0,0,0,100,100,0,0,1,1.5,0,8,10,10,0,1" % (font, size, alpha_hex, alpha_hex),
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -1552,38 +1573,33 @@ def build_ass(comments, cfg):
         seen.add(key)
         t0 = float(c["time"])
         color = ass_color(c.get("color", "ffffff"))
-        mode = c.get("mode", 1)
-        if mode == 0:
-            width = min(len(text), 40) * size * 0.85
-            td = scroll_duration(width, speed, res_x)
-            # 优先挑空闲轨道，避免同轨道弹幕追尾；全忙时选最早空闲的轨道
+        mode = int(c.get("mode", 0) or 0)
+        placed = False
+        if mode in (1, 2):
+            # 顶部 / 底部固定弹幕占用专用行，同一行前一条结束后才放下一条
+            lanes = top_ys if mode == 1 else bottom_ys
+            frees = top_free if mode == 1 else bottom_free
+            best = next((i for i, ft in enumerate(frees) if ft <= t0), None) if lanes else None
+            if best is not None:
+                y = lanes[best]
+                frees[best] = t0 + dur + 0.05
+                effect = "{\\an8\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
+                style = "Top" if mode == 1 else "Bottom"
+                t1 = t0 + dur
+                placed = True
+        if not placed:
+            # 滚动弹幕：按实际文字宽度排轨，同轨前一条完全进入画面后再排下一条；
+            # 所有轨道都忙时跳过该条，保证任何时刻都不重叠（固定弹幕无空位时也回退到这里）
             best = next((i for i, ft in enumerate(lane_free) if ft <= t0), None)
             if best is None:
-                best = min(range(max_lines), key=lambda i: lane_free[i])
-            y = ys[best]
-            lane_free[best] = t0 + td * 0.85
-            # an8 顶部对齐：y 即文字上沿，避免第一行跑到画面外被裁掉
-            effect = "{\\an8\\move(%d,%d,%d,%d)\\c%s}" % (res_x, y, -int(width), y, color)
+                continue
+            width = text_width(text, size)
+            td = scroll_duration(width, speed, res_x)
+            y = scroll_ys[best]
+            lane_free[best] = t0 + (width + gap_px) / speed
+            effect = "{\\an7\\move(%d,%d,%d,%d)\\c%s}" % (res_x, y, -int(width), y, color)
             style = "Scroll"
             t1 = t0 + td
-        elif mode == 2:
-            best = next((i for i, ft in enumerate(bottom_lane) if ft <= t0), None)
-            if best is None:
-                best = min(range(bottom_lines), key=lambda i: bottom_lane[i])
-            y = int(region_h - 24 - best * size * 1.35)
-            bottom_lane[best] = t0 + dur * 0.8
-            effect = "{\\an2\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
-            style = "Bottom"
-            t1 = t0 + dur
-        else:
-            best = next((i for i, ft in enumerate(top_lane) if ft <= t0), None)
-            if best is None:
-                best = min(range(top_lines), key=lambda i: top_lane[i])
-            y = 32 + best * int(size * 1.35)
-            top_lane[best] = t0 + dur * 0.8
-            effect = "{\\an8\\pos(%d,%d)\\c%s}" % (res_x // 2, y, color)
-            style = "Top"
-            t1 = t0 + dur
         lines.append("Dialogue: 0,%s,%s,%s,,0,0,0,,%s%s" % (ass_time(t0), ass_time(t1), style, effect, text))
         count += 1
         if count >= max_comments:
@@ -1628,13 +1644,14 @@ def parse_ass_tags(text):
 
 
 def restyle_ass_file(path, cfg):
-    """按当前「显示区域 / 速度 / 字号 / 透明度」重排已生成的 ASS 弹幕文件（不重新下载）"""
+    """按当前「显示区域 / 速度 / 字号 / 透明度」重排已生成的 ASS 弹幕文件（不重新下载）：
+    按真实文字宽度重新排轨，轨道已满的弹幕直接丢弃，保证画面不重叠"""
     a = cfg.get("ass") or {}
     size = max(16, int(a.get("font_size", 46)))
     dur = max(1.0, float(a.get("duration", 8.0)))
     speed = max(20.0, float(a.get("speed", 220.0)))
-    top_lines = max(1, int(a.get("top_lines", 3)))
-    bottom_lines = max(1, int(a.get("bottom_lines", 3)))
+    top_lines = max(0, int(a.get("top_lines", 3)))
+    bottom_lines = max(0, int(a.get("bottom_lines", 3)))
     area = normalize_area(a.get("area", "full"))
     alpha_hex = ass_alpha(a)
     with open(path, encoding="utf-8-sig", errors="replace") as f:
@@ -1643,10 +1660,12 @@ def restyle_ass_file(path, cfg):
     res_x, res_y = 1920, 1080
     s_fmt_idx, e_fmt_idx, t_fmt_idx, st_fmt_idx = None, None, None, None
     section = ""
-    max_lines, ys, region_h = area_layout(res_y, area, size)
-    lane_free = [0.0] * max_lines
-    top_lane = [0.0] * top_lines
-    bottom_lane = [0.0] * bottom_lines
+    lay = ass_layout(res_y, area, size, top_lines, bottom_lines)
+    scroll_ys, top_ys, bottom_ys = lay["scroll"], lay["top"], lay["bottom"]
+    lane_free = [0.0] * len(scroll_ys)
+    top_free = [0.0] * len(top_ys)
+    bottom_free = [0.0] * len(bottom_ys)
+    gap_px = max(24.0, size * 0.6)
     out = []
     changed = 0
 
@@ -1668,8 +1687,11 @@ def restyle_ass_file(path, cfg):
                 res_y = max(240, int(s.split(":", 1)[1].strip()))
             except ValueError:
                 pass
-            max_lines, ys, region_h = area_layout(res_y, area, size)
-            lane_free = [0.0] * max_lines
+            lay = ass_layout(res_y, area, size, top_lines, bottom_lines)
+            scroll_ys, top_ys, bottom_ys = lay["scroll"], lay["top"], lay["bottom"]
+            lane_free = [0.0] * len(scroll_ys)
+            top_free = [0.0] * len(top_ys)
+            bottom_free = [0.0] * len(bottom_ys)
             out.append(line)
             continue
         if section == "[V4+ Styles]":
@@ -1688,11 +1710,13 @@ def restyle_ass_file(path, cfg):
                         i = hdr.index(key)
                         if i < len(cols) and re.match(r"^&H[0-9A-Fa-f]{8}$", cols[i]):
                             cols[i] = "&H" + alpha_hex + cols[i][4:]
-                # 滚动样式改为顶部对齐，配合 \move 的 y 坐标不再裁掉最上一行
-                if cols and cols[0].strip().lower() == "scroll" and "alignment" in hdr:
-                    ai = hdr.index("alignment")
-                    if ai < len(cols):
-                        cols[ai] = "8"
+                # 滚动样式改为左上对齐，固定弹幕改顶部对齐，配合显式 \an 标签
+                if cols and "alignment" in hdr:
+                    nm = cols[0].strip().lower()
+                    if nm in ("scroll", "top", "bottom"):
+                        ai = hdr.index("alignment")
+                        if ai < len(cols):
+                            cols[ai] = "7" if nm == "scroll" else "8"
                 out.append("Style: " + ",".join(cols))
                 continue
             out.append(line)
@@ -1715,54 +1739,63 @@ def restyle_ass_file(path, cfg):
             text = cols[t_fmt_idx]
             prefix, suffix, rest, (mv, ps, anchor) = parse_ass_tags(text)
             style_name = cols[st_fmt_idx].strip() if st_fmt_idx is not None and st_fmt_idx < len(cols) else ""
-            if mv is None:
-                # 顶部/底部固定弹幕也随显示区域收拢（半屏 / 三分之一屏）
-                if ps is not None and style_name in ("Top", "Bottom") and anchor in ("2", "8"):
-                    color = ""
-                    cm = re.search(r"\\(?:1?c)&H[0-9A-Fa-f]+", rest)
-                    if cm:
-                        color = "\\c&H" + cm.group(0).split("&H", 1)[1]
-                        rest = rest.replace(cm.group(0), "")
-                    if style_name == "Top":
-                        best = next((i for i, ft in enumerate(top_lane) if ft <= t0), None)
-                        if best is None:
-                            best = min(range(top_lines), key=lambda i: top_lane[i])
-                        top_lane[best] = t0 + dur * 0.8
-                        ny = 32 + best * int(size * 1.35)
-                    else:
-                        best = next((i for i, ft in enumerate(bottom_lane) if ft <= t0), None)
-                        if best is None:
-                            best = min(range(bottom_lines), key=lambda i: bottom_lane[i])
-                        bottom_lane[best] = t0 + dur * 0.8
-                        ny = int(region_h - 24 - best * size * 1.35)
-                    tags = "\\an%s\\pos(%d,%d)" % (anchor, res_x // 2, ny) + color + (("\\" + rest.lstrip("\\")) if rest else "")
-                    cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
-                    out.append("Dialogue: " + ",".join(cols))
-                    changed += 1
-                    continue
-                out.append(line)
-                continue
-            x1, y1, x2, y2 = [float(mv.group(i)) for i in (1, 2, 3, 4)]
-            travel = abs(x2 - x1) if abs(x2 - x1) > 10 else res_x
-            width = max(80.0, min(travel - res_x, 900.0)) if travel > res_x else max(80.0, min(len(prefix + suffix), 40) * size * 0.85)
-            td = scroll_duration(width, speed, res_x)
-            best = next((i for i, ft in enumerate(lane_free) if ft <= t0), None)
-            if best is None:
-                best = min(range(max_lines), key=lambda i: lane_free[i])
-            y = ys[best]
-            lane_free[best] = t0 + td * 0.85
             color = ""
             cm = re.search(r"\\(?:1?c)&H[0-9A-Fa-f]+", rest)
             if cm:
                 color = "\\c&H" + cm.group(0).split("&H", 1)[1]
                 rest = rest.replace(cm.group(0), "")
-            an = anchor if anchor in ("7", "8", "9") else "8"
-            tags = "\\an%s\\move(%d,%d,%d,%d)" % (an, res_x, y, -int(width), y) + color + (("\\" + rest.lstrip("\\")) if rest else "")
-            cols[0] = cols[0].strip()
-            cols[e_fmt_idx] = ass_time(t0 + td)
-            cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
-            out.append("Dialogue: " + ",".join(cols))
-            changed += 1
+            tail = ("\\" + rest.lstrip("\\")) if rest else ""
+            plain = prefix + suffix
+
+            if mv is not None:
+                width = text_width(plain, size)
+                best = next((i for i, ft in enumerate(lane_free) if ft <= t0), None)
+                if best is None:
+                    # 该时刻所有滚动轨道均被占用，丢弃此条以避免重叠
+                    changed += 1
+                    continue
+                td = scroll_duration(width, speed, res_x)
+                y = scroll_ys[best]
+                lane_free[best] = t0 + (width + gap_px) / speed
+                tags = "\\an7\\move(%d,%d,%d,%d)" % (res_x, y, -int(width), y) + color + tail
+                cols[0] = cols[0].strip()
+                cols[e_fmt_idx] = ass_time(t0 + td)
+                cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
+                out.append("Dialogue: " + ",".join(cols))
+                changed += 1
+                continue
+
+            if ps is not None and style_name in ("Top", "Bottom") and anchor in ("2", "8"):
+                lanes = top_ys if style_name == "Top" else bottom_ys
+                frees = top_free if style_name == "Top" else bottom_free
+                best = next((i for i, ft in enumerate(frees) if ft <= t0), None) if lanes else None
+                if best is not None:
+                    y = lanes[best]
+                    frees[best] = t0 + dur + 0.05
+                    tags = "\\an8\\pos(%d,%d)" % (res_x // 2, y) + color + tail
+                    cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
+                    out.append("Dialogue: " + ",".join(cols))
+                    changed += 1
+                    continue
+                # 固定行已满：回退为滚动弹幕；滚动也没空位则丢弃
+                best = next((i for i, ft in enumerate(lane_free) if ft <= t0), None)
+                if best is None:
+                    changed += 1
+                    continue
+                width = text_width(plain, size)
+                td = scroll_duration(width, speed, res_x)
+                y = scroll_ys[best]
+                lane_free[best] = t0 + (width + gap_px) / speed
+                tags = "\\an7\\move(%d,%d,%d,%d)" % (res_x, y, -int(width), y) + color + tail
+                if st_fmt_idx is not None and st_fmt_idx < len(cols):
+                    cols[st_fmt_idx] = "Scroll"
+                cols[e_fmt_idx] = ass_time(t0 + td)
+                cols[t_fmt_idx] = prefix + "{" + tags + "}" + suffix
+                out.append("Dialogue: " + ",".join(cols))
+                changed += 1
+                continue
+
+            out.append(line)
             continue
         out.append(line)
 
