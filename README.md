@@ -1,5 +1,9 @@
 # fnos-danmu · 飞牛影视弹幕下载器
 
+[![Docker Hub](https://img.shields.io/badge/Docker%20Hub-freyazz%2Ffnos--danmu-2496ED?logo=docker&logoColor=white)](https://hub.docker.com/r/freyazz/fnos-danmu) [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+
+> Docker Hub 镜像：[`freyazz/fnos-danmu:latest`](https://hub.docker.com/r/freyazz/fnos-danmu) · 详细安装步骤见下方「快速部署」。
+
 给飞牛影视（fnOS）媒体库自动下载弹幕的独立 Docker 服务。扫描媒体目录 → 解析片名与季集 → 从腾讯视频 / 爱奇艺 / 优酷 / 芒果TV / B站 / 弹弹play(可选) 匹配弹幕 → 生成与视频同名的 ASS 滚动弹幕字幕（`影片名_danmu].ass`），供飞牛影视、Emby、PotPlayer 等播放器直接加载，并提供一个中文 Web 管理界面。
 
 - **5 个平台直连源全部免费、无需任何开发者凭证**：腾讯视频、爱奇艺、优酷、芒果TV、B站（直接抓取各平台播放器使用的弹幕接口）；弹弹play 聚合接口仅作可选兜底
@@ -22,43 +26,82 @@
 
 ## 快速部署
 
-### 方式一：docker compose（推荐）
+镜像已发布到 Docker Hub：**[`freyazz/fnos-danmu:latest`](https://hub.docker.com/r/freyazz/fnos-danmu)**（基于 `python:3.12-slim`，约 133 MB，linux/amd64）。**不需要 clone 源码，也不需要本地构建**，有 Docker 就能装。
 
-```bash
-git clone https://github.com/Freya700/fnos-danmu.git
-cd fnos-danmu
+### 准备工作
 
-# 按实际路径修改 docker-compose.yml 里媒体目录挂载的左侧（宿主机真实路径），右侧固定为容器内 /media
-# 首次启动会自动生成 ./config/config.json（保存飞牛/弹弹play 凭证，权限 600，请勿提交到 git）
-docker compose up -d --build
+- 设备已安装 Docker 与 Docker Compose（飞牛 NAS 可在「Docker / 应用中心」或 SSH 中使用）。
+- 查好自己的**媒体根目录真实路径**（下面以飞牛常见路径 `/vol2/1000/media` 为例，请按实际修改）。
+- 媒体目录必须**可写**：弹幕 `*_danmu].ass` 会生成在视频同目录；宿主机 `8099` 端口未被占用。
+- 首次启动会自动在 `./config` 下生成 `config.json`（权限 600，保存飞牛账号密码、影视库映射、缓存与日志），**请勿公开或提交到 git**，升级时保留该目录即可不丢配置。
 
-# 查看状态 / 日志
-docker compose ps
-docker compose logs -f --tail 100
+### 方式一：docker compose（推荐，直接拉镜像）
+
+新建目录 `fnos-danmu`，把下面的 `docker-compose.yml` 放进去（本仓库根目录已提供该文件，可直接下载）：
+
+```yaml
+services:
+  fnos-danmu:
+    image: freyazz/fnos-danmu:latest
+    container_name: fnos-danmu
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./config:/config          # 配置与缓存持久化
+      - /vol2/1000/media:/media   # 媒体目录：只改左边，右边固定 /media
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8099/api/status >/dev/null || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
 ```
 
-> **在别的设备上部署**：只需拷贝仓库目录（或 `git clone` + 本 `docker-compose.yml`），改好媒体目录挂载后执行 `docker compose up -d --build`，然后打开 `http://<设备IP>:8099`：
-> 0) 打开 `http://<设备IP>:8099`，用默认账号 `666` / 密码 `666` 登录（页面底部「⑥ 登录账号与密码」可修改）；
-> 1) ① 填入飞牛影视地址、账号密码并登录读取媒体库（容器内统一使用 `/media`，飞牛 API 返回的宿主机路径会按 `path_map` 自动换算，无需手改路径）；
-> 2) 若飞牛返回的目录名与本机挂载内的目录名对不上，可在 ② 每个影视库下方点「选择目录」选中本机实际文件夹（自定义目录保存在 `lib_override`，同步影视库不会覆盖）；
-> 3) 按需在「本地扫盘设置」选择定时扫描间隔或实时监控。
-> 媒体挂载必须**可写**（弹幕 `*_danmu].ass` 要写到视频同目录）；修改 compose 后重新 `docker compose up -d` 即可，配置和缓存都在 `./config` 里不会丢。
+**只需改一行**：把 `- /vol2/1000/media:/media` 的**左侧**换成这台设备上真实的媒体根目录，**右侧固定 `/media` 不要改**。
 
-### 方式二：docker run
+然后执行：
 
 ```bash
-docker build -t fnos-danmu:latest .
-mkdir -p ./config && cp config.json ./config/config.json
+docker compose up -d
+docker compose ps                    # 查看运行状态（healthy 为正常）
+docker compose logs -f --tail 100    # 查看日志
+```
+
+以后升级镜像：`docker compose pull && docker compose up -d`。修改 compose 后执行 `docker compose up -d` 即可生效，`./config` 里的配置与缓存不会丢。
+
+> **媒体分散在多块盘**：追加挂载行，如 `- /vol1/1000/media:/media2`、`- /mnt/movie2:/media3`，随后在网页 ② 每个影视库下方点「选择目录」点选对应文件夹。容器内媒体路径统一为 `/media`（扩展盘为 `/media2`…），飞牛 API 返回的宿主机路径会按 `config.json` 的 `path_map` 自动换算，无需手改。
+
+### 方式二：docker run（不写 compose 文件）
+
+```bash
+mkdir -p ./fnos-danmu/config && cd ./fnos-danmu
 
 docker run -d --name fnos-danmu --restart unless-stopped \
   -p 8099:8099 \
   -v "$(pwd)/config:/config" \
   -v /vol2/1000/media:/media \
   -e TZ=Asia/Shanghai \
-  fnos-danmu:latest
+  freyazz/fnos-danmu:latest
 ```
 
-启动后打开 `http://<NAS_IP>:8099`，输入默认账号 `666`、密码 `666` 登录，建议登录后立即点击右上角「账号设置」修改。
+同样只把 `/vol2/1000/media` 换成实际媒体目录，右侧 `/media` 保持不变。
+
+### 方式三：从源码本地构建（开发 / 自定义修改）
+
+```bash
+git clone https://github.com/Freya700/fnos-danmu.git
+cd fnos-danmu
+docker compose -f docker-compose.build.yml up -d --build
+```
+
+### 装好后怎么开始（3 步）
+
+1. 打开 `http://<设备IP>:8099`，用默认账号 `666` / 密码 `666` 登录，**建议立即点右上角「账号设置」改密**；
+2. ① 卡片填飞牛影视后台地址（如 `http://192.168.1.100:5666`）、账号密码，点「登录并读取媒体库」；
+3. ② 勾选要下载弹幕的影视库，点「下载所选库（增量·近7天）」或「全量」。若飞牛返回的目录名与本机挂载目录对不上，可在每个库下方点「选择目录」指定本机文件夹；再按需在「本地扫盘设置」选择定时扫描或实时监控。
 
 ## 使用说明（Web 界面）
 
@@ -69,7 +112,7 @@ docker run -d --name fnos-danmu --restart unless-stopped \
    - **并发下载数**：可选 1–10 或直接输入，表示同时下载几个弹幕；点「保存并发数」后对正在进行的下载也立即生效。
 3. **③ 弹幕样式设置**：**显示区域**可选「全屏 / 半屏（上半屏）/ 三分之一屏」，行数与轨道会按区域高度和字号自动适配（顶部对齐，不会裁掉最上一行；顶部/底部固定弹幕也会收拢到该区域内），并自动跳过会重叠的弹幕，保证画面不重叠；还可调速度（40–800 px/s）、字号、不透明度、固定弹幕时长。「保存设置」只影响之后新下载的弹幕；「保存并应用到已有弹幕」会把所选库里已有 `*_danmu].ass` 原地重排（保留文字、颜色与顶/底部弹幕），**服务暂停时也可使用**（只改写本地 ASS，不抓取弹幕）。
 4. **④ 弹弹play 凭证（可选）**：提高冷门/老剧匹配率，见下文。
-5. **连接 MoviePilot（可选）**：在 ② 与「本地扫盘设置」之间填写 MoviePilot 的 Web 地址（如 `http://192.168.50.130:3000`）和 API Key（MoviePilot「设置 → 高级 → API 密钥 / API_TOKEN」），点「测试连接并检测」或「保存设置」；留空即不启用。
+5. **连接 MoviePilot（可选）**：在 ② 与「本地扫盘设置」之间填写 MoviePilot 的 Web 地址（如 `http://192.168.1.100:3000`）和 API Key（MoviePilot「设置 → 高级 → API 密钥 / API_TOKEN」），点「测试连接并检测」或「保存设置」；留空即不启用。
 6. **任务队列与已完成**：独立的大尺寸双栏窗口；**左侧分上下两块**——上方显示排队中/正在处理的视频，下方显示最近下载成功的 10 条日志（含精确到秒的完成时间、发现渠道标签、影视库/文件名与弹幕条数）；右侧「已完成」按影视库与剧集分组（影视库默认收起，点击展开），点击剧集可展开查看具体集数、状态、弹幕条数、发现渠道与完成时间，按时间从近到远排序（重启容器后会从缓存恢复历史完成记录）。
    - **弹幕来源标签**：每行显示 B站 / 腾讯 / 优酷 / 芒果 / 爱奇艺 / 弹弹play 等平台彩色标签，鼠标悬停可看完整来源 ID；常规的双通道命中（`API+扫盘`）不再显示，仅当出现 `MoviePilot`（经 MoviePilot 整理入库）、`飞牛API`（保留旧修改时间、只能靠 API 发现）、`本地扫盘`、`实时监控` 这类特殊渠道时才额外提示。
 
@@ -142,9 +185,18 @@ python danmu_service.py --daemon --interval 21600 --web 0.0.0.0:8099
 1. 打开 <https://dev.dandanplay.com> 注册开发者账号并登录；
 2. 完善开发者资料、通过邮箱验证；
 3. 「应用管理」→ 创建应用（用途写"个人 NAS 弹幕下载"），项目地址/联系方式需真实可验证；
-4. 审核通过后复制 **AppId（纯数字）** 与 **AppSecret（长字符串）**，填到 Web ⑤ 卡片点「验证并保存」。
+4. 审核通过后复制 **AppId（纯数字）** 与 **AppSecret（长字符串）**，填到 Web ④ 卡片点「验证并保存」。
 
 > 注意：AppId / AppSecret **不是**弹弹play 网站的账号密码。
+
+### 文件哈希精确匹配（可选开关）
+
+在 ④ 卡片勾选「启用文件哈希精确匹配」后，下载前会读取视频**前 16MB 计算 MD5**（弹弹play `fileHash` 规范，按文件路径 + 修改时间 + 大小缓存，不重复读盘），调用弹弹play `/api/v2/match` 直接定位唯一的 `episodeId` 拉取对应弹幕库。相比按标题+集数猜测，可避免同名不同版本、错季、错集、剧场版/年番分段等误匹配。
+
+- 需要已填写并验证弹弹play AppId / AppSecret（其他 5 个直连平台没有文件哈希接口，仍走标题匹配）；
+- 哈希未命中或接口异常时自动回退原有标题匹配流程，不会导致下载失败；
+- 开关只对**新下载**生效，已有 ASS 不会被覆盖；需要对旧影片重下时请勾选「强制重下」；
+- 配置文件字段为 `"hash_match": false`（默认关闭）。
 
 ## 弹幕文件命名与兼容性
 

@@ -53,6 +53,7 @@
     "app_id": "",
     "app_secret": ""
   },
+  "hash_match": false,
   "moviepilot": {
     "base": "",
     "api_key": ""

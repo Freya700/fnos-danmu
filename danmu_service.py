@@ -57,6 +57,9 @@ TASK_DONE = OrderedDict()      # 已完成记录：文件绝对路径 -> 记录�
 TASK_DONE_MAX = 8000           # 最多保留的不同视频数（覆盖整个媒体库）
 DISCOVER_VIA = {}              # 绝对路径 -> 发现渠道（API+扫盘 / 飞牛API / 本地扫盘 / 实时监控 / 手动）
 VIA_LOCK = threading.Lock()
+HASH_CACHE = OrderedDict()     # (path, mtime, size) -> 前 16MB MD5，避免重复读盘
+HASH_LOCK = threading.Lock()
+HASH_CACHE_MAX = 600
 
 
 def set_discover_via(mapping):
@@ -1984,6 +1987,94 @@ def dandan_headers(path, dcfg):
     return ["X-AppId: " + app_id, "X-Timestamp: " + ts, "X-Signature: " + sig]
 
 
+def video_file_hash(path):
+    """计算视频前 16MB 数据的 MD5（弹弹play fileHash 规范），按 (path,mtime,size) 缓存避免重复读盘"""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    ck = (os.path.abspath(path), st.st_mtime, st.st_size)
+    with HASH_LOCK:
+        if ck in HASH_CACHE:
+            HASH_CACHE.move_to_end(ck)
+            return HASH_CACHE[ck]
+        while len(HASH_CACHE) >= HASH_CACHE_MAX:
+            HASH_CACHE.popitem(last=False)
+    if st.st_size <= 0:
+        return ""
+    h = hashlib.md5()
+    try:
+        with open(path, "rb") as f:
+            left = 16 * 1024 * 1024
+            while left > 0:
+                chunk = f.read(min(left, 1024 * 1024))
+                if not chunk:
+                    break
+                h.update(chunk)
+                left -= len(chunk)
+    except OSError as e:
+        log("  计算文件哈希失败 %s: %s" % (os.path.basename(path), e))
+        return ""
+    digest = h.hexdigest()
+    with HASH_LOCK:
+        HASH_CACHE[ck] = digest
+    return digest
+
+
+def dandan_match_episode(path, cfg):
+    """用视频文件哈希调用弹弹play /api/v2/match 精确识别弹幕库，返回 (episodeId, animeTitle, episodeTitle)"""
+    dcfg = cfg.get("dandanplay") or {}
+    if not dcfg.get("enabled") or not dcfg.get("app_id") or not dcfg.get("app_secret"):
+        return None
+    fh = video_file_hash(path)
+    if not fh:
+        return None
+    path_api = "/api/v2/match"
+    obj = {"fileName": os.path.basename(path), "fileHash": fh, "matchMode": "hashAndFileName"}
+    try:
+        d = http_post_json("https://api.dandanplay.net" + path_api, obj,
+                           headers=dandan_headers(path_api, dcfg), timeout=20)
+    except Exception as e:
+        log("  哈希匹配请求异常: %s" % e)
+        return None
+    matches = d.get("matches") or []
+    if not d.get("isMatched") or not matches:
+        return None
+    m = matches[0]
+    ep_id = m.get("episodeId")
+    if not ep_id:
+        return None
+    return ep_id, str(m.get("animeTitle") or ""), str(m.get("episodeTitle") or "")
+
+
+def fetch_dandanplay_episode(ep_id, cfg):
+    """按已知 episodeId 直接拉取弹弹play 弹幕（哈希精确匹配命中后使用）"""
+    dcfg = cfg.get("dandanplay") or {}
+    if not dcfg.get("enabled") or not dcfg.get("app_id") or not ep_id:
+        return [], ""
+    cpath = "/api/v2/comment/%s" % ep_id
+    d2 = http_json("https://api.dandanplay.net%s?withRelated=true&chConvert=0" % cpath,
+                   headers=dandan_headers(cpath, dcfg))
+    comments = []
+    for c in (d2.get("comments") or []):
+        p = str(c.get("p", "")).split(",")
+        if not p:
+            continue
+        try:
+            tm = float(p[0])
+            mode = int(c.get("mode", 1))
+        except ValueError:
+            continue
+        rgb = int(c.get("color", 16777215))
+        color_hex = "%02x%02x%02x" % ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
+        bmode = 2 if mode == 4 else (1 if mode == 5 else 0)  # 4 底部 / 5 顶部 / 其余滚动
+        comments.append({"time": tm, "text": c.get("text", ""), "color": color_hex, "mode": bmode})
+    if len(comments) >= cfg.get("min_comments", 10):
+        log("  弹弹play命中: %s (%d 条)" % (ep_id, len(comments)))
+        return comments, "dandanplay:%s" % ep_id
+    return [], ""
+
+
 def fetch_dandanplay(meta, cfg):
     dcfg = cfg.get("dandanplay") or {}
     if not dcfg.get("enabled") or not dcfg.get("app_id"):
@@ -2007,27 +2098,10 @@ def fetch_dandanplay(meta, cfg):
             break
     if not best or not best[1]:
         return [], ""
-    ep_id = best[1]
-    cpath = "/api/v2/comment/%s" % ep_id
-    d2 = http_json("https://api.dandanplay.net%s?withRelated=true&chConvert=0" % cpath,
-                   headers=dandan_headers(cpath, dcfg))
-    comments = []
-    for c in (d2.get("comments") or []):
-        p = str(c.get("p", "")).split(",")
-        if not p:
-            continue
-        try:
-            tm = float(p[0])
-            mode = int(c.get("mode", 1))
-        except ValueError:
-            continue
-        rgb = int(c.get("color", 16777215))
-        color_hex = "%02x%02x%02x" % ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255)
-        bmode = 2 if mode == 4 else (1 if mode == 5 else 0)  # 4 底部 / 5 顶部 / 其余滚动
-        comments.append({"time": tm, "text": c.get("text", ""), "color": color_hex, "mode": bmode})
-    if len(comments) >= cfg.get("min_comments", 10):
-        log("  弹弹play命中: %s / %s (%d 条)" % (best[2], best[3], len(comments)))
-        return comments, "dandanplay:%s" % ep_id
+    comments, src = fetch_dandanplay_episode(best[1], cfg)
+    if comments:
+        log("  弹弹play标题命中: %s / %s (%d 条)" % (best[2], best[3], len(comments)))
+        return comments, src
     if delay:
         time.sleep(delay)
     return [], ""
@@ -2590,8 +2664,23 @@ def process_video(path, cfg, cache, force=False):
     log("处理: %s -> 片名=%s 季=%s 集=%s 电影=%s" % (
         os.path.basename(path), meta["title"], meta["season"], meta["episode"], meta["is_movie"]))
     comments, src = [], ""
-    for name in cfg.get("sources", DEFAULT_SOURCES):
-        fn = FETCHERS.get(name)
+    hash_fn = None
+    dcfg = cfg.get("dandanplay") or {}
+    if cfg.get("hash_match") and dcfg.get("enabled") and dcfg.get("app_id") and dcfg.get("app_secret"):
+        hit = dandan_match_episode(path, cfg)
+        if hit:
+            ep_id, anime_title, ep_title = hit
+            log("  哈希精确匹配命中: %s / %s (episodeId=%s)" % (anime_title, ep_title, ep_id))
+            def _by_hash(_meta, _cfg, _ep=ep_id):
+                return fetch_dandanplay_episode(_ep, _cfg)
+            hash_fn = _by_hash
+        else:
+            log("  哈希匹配未命中，回退标题匹配: %s" % os.path.basename(path))
+    order = list(cfg.get("sources", DEFAULT_SOURCES))
+    if hash_fn:
+        order = ["dandanplay"] + [n for n in order if n != "dandanplay"]
+    for name in order:
+        fn = hash_fn if hash_fn and name == "dandanplay" else FETCHERS.get(name)
         if not fn:
             continue
         try:
@@ -3202,6 +3291,7 @@ def make_handler(cfg, cache, state):
                     "ass": dict(cfg.get("ass") or {}, area=normalize_area((cfg.get("ass") or {}).get("area"))),
                     "dandanplay": {"enabled": cfg.get("dandanplay", {}).get("enabled", False),
                                    "app_id": cfg.get("dandanplay", {}).get("app_id", "")},
+                    "hash_match": bool(cfg.get("hash_match", False)),
                     "fnos": {"base": (cfg.get("fnos") or {}).get("base", ""),
                              "username": (cfg.get("fnos") or {}).get("username", ""),
                              "has_password": bool((cfg.get("fnos") or {}).get("password")),
@@ -3247,6 +3337,10 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .onerow button{flex-shrink:0;margin:0}
 .onerow .feedback{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-left:4px}
 #appid{width:180px} #appsecret{width:220px}
+.hashrow{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:11px;padding-top:11px;border-top:1px dashed #e5e7eb}
+.hashrow label{display:flex;align-items:center;gap:6px;font-size:13px;white-space:nowrap;cursor:pointer}
+.hashrow input[type=checkbox]{width:15px;height:15px;margin:0}
+.hashrow .muted{flex:1;min-width:220px}
 #fnosBase{width:220px} #fnosUser{width:100px} #fnosPass{width:140px}
 .servicebar{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .servicebar .muted{margin:0}
@@ -3427,7 +3521,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .modal .primary:hover{filter:brightness(1.05)}
 @media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}.leftstack{height:auto}.leftpart .listbox{height:min(26vh,240px)}.libs{grid-template-columns:1fr}}
 </style></head><body>
-<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><div style="display:flex;align-items:center;gap:10px"><span class="tag">fnOS · Emby · PotPlayer</span><button class="secondary" onclick="openAuthModal()" style="margin:0">账号设置</button></div></div>
+<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><div style="display:flex;align-items:center;gap:10px"><button class="secondary" onclick="openAuthModal()" style="margin:0">账号设置</button></div></div>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
 <span class="muted">暂停后停止定时与手动弹幕下载，Web 管理页仍可访问</span>
 <button id="svcBtn" class="secondary" onclick="toggleService()">暂停服务</button></div>
@@ -3498,13 +3592,14 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <div class="card"><h2>④ 弹弹play 开放平台凭证（可选，填后匹配最准）</h2>
 <p class="muted">需在 <a class="link" href="https://dev.dandanplay.com" target="_blank" rel="noopener">dev.dandanplay.com</a> 注册开发者 → 创建应用审核通过后获得 <b>AppId（数字）和 AppSecret（长密钥）</b>，<b>不是弹弹play 网站账号密码，也不是飞牛账号密码</b>。不填也能用爱奇艺 / B站源下载弹幕。</p>
 <div class="onerow"><input id="appid" placeholder="AppId（数字编号）"><input id="appsecret" placeholder="AppSecret（长密钥）">
-<button onclick="saveCfg()">验证并保存</button><span id="cfgMsg" class="feedback"></span></div></div>
+<button onclick="saveCfg()">验证并保存</button><span id="cfgMsg" class="feedback"></span></div>
+<div class="hashrow"><label><input type="checkbox" id="hashMatch" onchange="saveHashMatch()"> <b>启用文件哈希精确匹配</b></label><span class="muted" style="margin:0">读取视频前 16MB 计算 MD5，调用弹弹play 文件识别精确锁定弹幕库，避免同名错季/错集；未命中自动回退标题匹配。需先填入上方凭证，仅对新下载生效。</span><span id="hashMsg" class="feedback"></span></div></div>
 
 <div class="card tasks-card"><h2>任务队列与已完成</h2>
 <div class="lists">
 <div class="leftstack">
-<div class="leftpart qpart"><div class="listcol-title"><span class="dot blue"></span>待处理队列 <span id="qCount" class="tag">0</span></div><div id="queueList" class="listbox"></div></div>
 <div class="leftpart rpart"><div class="listcol-title"><span class="dot green"></span>最近下载成功（10 条）</div><div id="recentList" class="listbox"></div></div>
+<div class="leftpart qpart"><div class="listcol-title"><span class="dot blue"></span>待处理队列 <span id="qCount" class="tag">0</span></div><div id="queueList" class="listbox"></div></div>
 </div>
 <div><div class="listcol-title"><span class="dot green"></span>已完成（按影视库分组 · 点剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
 </div></div>
@@ -3691,6 +3786,7 @@ function refresh(){fetch('/api/status').then(r=>{if(r.status===401){location.rel
     if(d.ass)area.value=d.ass.area||'full';
     ['speed','font_size','opacity','duration'].forEach(k=>{if(d.ass&&d.ass[k]!==undefined)document.getElementById(k).value=d.ass[k];});
     appid.value=d.dandanplay.app_id||'';
+    document.getElementById('hashMatch').checked=!!d.hash_match;
     if(d.fnos){fnosBase.value=d.fnos.base||'';fnosUser.value=d.fnos.username||'';
       fnosPass.placeholder=d.fnos.has_password?'已保存，留空沿用':'飞牛密码';}
     if(d.moviepilot){mpBase.value=d.moviepilot.base||'';
@@ -3826,6 +3922,14 @@ function saveStyle(restyle){let libs=chosen();
 function saveCfg(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({app_id:appid.value.trim(),app_secret:appsecret.value.trim()})})
   .then(r=>r.json()).then(d=>{feedback(cfgMsg,d.msg,d.ok);appid.value=appid.value.trim();refresh();});}
+function saveHashMatch(){
+  const on=document.getElementById('hashMatch').checked;
+  feedback(hashMsg,'正在保存哈希匹配开关…',true);
+  fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({hash_match:on})})
+  .then(r=>r.json()).then(d=>{feedback(hashMsg,d.msg,d.ok);refresh();})
+  .catch(()=>feedback(hashMsg,'请求失败，请稍后重试',false));
+}
 function saveMoviePilot(testOnly){
   feedback(mpMsg,testOnly?'正在连接 MoviePilot 并检测整理记录…':'正在保存并检测 MoviePilot…',true);
   fetch('/api/moviepilot',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -4219,6 +4323,14 @@ refresh();setInterval(refresh,4000);
                             a["area"] = normalize_area(d["ass"]["area"])
                         msg.append("显示区域=%s 速度=%s" % (
                             AREA_NAMES.get(normalize_area(a.get("area")), "全屏"), a.get("speed")))
+                    if "hash_match" in d:
+                        cfg["hash_match"] = bool(d["hash_match"])
+                        dd = cfg.get("dandanplay") or {}
+                        if cfg["hash_match"]:
+                            msg.append("哈希精确匹配=开（对新下载生效%s）" %
+                                       ("" if dd.get("enabled") else "；需先填写弹弹play凭证"))
+                        else:
+                            msg.append("哈希精确匹配=关")
                     if "app_id" in d or "app_secret" in d:
                         dd = cfg.setdefault("dandanplay", {})
                         dd["app_id"] = d.get("app_id", dd.get("app_id", "")).strip()

@@ -1,7 +1,7 @@
 services:
   fnos-danmu:
-    build: .
-    image: fnos-danmu:latest
+    # 直接拉取 Docker Hub 现成镜像，无需 clone 源码或本地构建
+    image: freyazz/fnos-danmu:latest
     container_name: fnos-danmu
     restart: unless-stopped
     ports:
