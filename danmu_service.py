@@ -54,6 +54,20 @@ CACHE_LOCK = threading.RLock()   # 保护 cache / META，避免多线程下载�
 TASK_QUEUE = []                # 待处理 / 正在处理的视频任务
 TASK_DONE = OrderedDict()      # 已完成记录：文件绝对路径 -> 记录（按文件去重，重新扫描只刷新不新增）
 TASK_DONE_MAX = 8000           # 最多保留的不同视频数（覆盖整个媒体库）
+DISCOVER_VIA = {}              # 绝对路径 -> 发现渠道（API+扫盘 / 飞牛API / 本地扫盘 / 实时监控 / 手动）
+VIA_LOCK = threading.Lock()
+
+
+def set_discover_via(mapping):
+    with VIA_LOCK:
+        DISCOVER_VIA.clear()
+        DISCOVER_VIA.update(mapping)
+
+
+def take_discover_via(path):
+    k = os.path.abspath(path)
+    with VIA_LOCK:
+        return DISCOVER_VIA.pop(k, "") or "手动"
 
 
 def done_list():
@@ -275,6 +289,7 @@ def group_done(items):
             "name": name, "ep": ep_label, "order": ep_order,
             "status": t.get("status", ""), "count": t.get("count", 0),
             "source": t.get("source", ""), "at": at,
+            "via": t.get("via", ""),
             "ts": str(t.get("ts") or (fmt_done_time(at) if at else "")),
         })
     out = []
@@ -2576,6 +2591,7 @@ def restore_done(cache, cfg):
         rows.append((at, os.path.abspath(k), {
             "name": name, "lib": lib_name_for(k, cfg), "series": series, "ep": ep_label,
             "status": status, "count": count, "source": src,
+            "via": v.get("via") or "历史记录",
             "at": at, "ts": fmt_done_time(at),
         }))
     rows.sort(key=lambda x: x[0])
@@ -2608,6 +2624,11 @@ def process_tracked(path, cfg, cache, force):
         with TASK_LOCK:
             TASK_QUEUE[:] = [t for t in TASK_QUEUE if t["file"] != path]
         if status != "skip":
+            via = take_discover_via(path)
+            ck = os.path.abspath(path)
+            with CACHE_LOCK:
+                if isinstance(cache.get(ck), dict):
+                    cache[ck]["via"] = via
             # 下载成功时间：优先取 ASS 弹幕文件的写入时间（下载/生成时刻），没有则取本次处理时间
             ass_file = str(ent.get("ass") or "")
             at = 0.0
@@ -2624,7 +2645,7 @@ def process_tracked(path, cfg, cache, force):
             record_done(os.path.abspath(path), {
                 "name": name, "lib": lib_name_for(path, cfg),
                 "series": series, "ep": ep_label,
-                "status": status, "count": count, "source": src,
+                "status": status, "count": count, "source": src, "via": via,
                 "at": at, "ts": fmt_done_time(at),
             }, keep_ok=(status == "exists"))
         return status, count
@@ -2681,9 +2702,23 @@ def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs
             LAST_DISCOVER["queued"] = len(videos)
     if limit:
         videos = videos[:limit]
+    if explicit_files is not None:
+        via_map = {os.path.abspath(p): "实时监控" for p in videos}
+    else:
+        local_set = set(os.path.abspath(p) for p in local_recent)
+        api_set = set(os.path.abspath(p) for p in (api_paths or []))
+        via_map = {}
+        for p in videos:
+            ap = os.path.abspath(p)
+            in_local, in_api = ap in local_set, ap in api_set
+            via_map[ap] = ("API+扫盘" if (in_local and in_api) else
+                           "飞牛API" if in_api else
+                           "本地扫盘" if in_local else "飞牛API")
+    set_discover_via(via_map)
     with TASK_LOCK:
         TASK_QUEUE[:] = [{"file": p, "name": os.path.basename(p),
-                          "lib": lib_name_for(p, cfg), "status": "queued"} for p in videos]
+                          "lib": lib_name_for(p, cfg), "status": "queued",
+                          "via": via_map.get(os.path.abspath(p), "")} for p in videos]
     stats = {"ok": 0, "exists": 0, "skip": 0, "miss": 0, "no-title": 0, "comments": 0}
     lock = threading.Lock()
     log("并发下载数: %d（可在 Web 界面随时调整 1-10）" % worker_limit(cfg))
@@ -2995,6 +3030,10 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .dname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dcount{color:#6b7280;font-size:11px;flex-shrink:0}
 .rowtime{margin-left:auto;color:#94a3b8;font-size:11px;flex-shrink:0;white-space:nowrap}
+.viatag{font-size:10px;line-height:1.4;padding:1px 6px;border-radius:99px;background:#f1f5f9;color:#64748b;border:1px solid #e2e8f0;flex-shrink:0;white-space:nowrap}
+.viatag.api{background:#ecfdf5;color:#047857;border-color:#d1fae5}
+.viatag.both{background:#eff6ff;color:#1d4ed8;border-color:#dbeafe}
+.viatag.watch{background:#fffbeb;color:#b45309;border-color:#fef3c7}
 /* ---------- UI v2 ---------- */
 body{max-width:1280px;margin:0 auto;padding:28px 24px 48px;font-size:13.5px;line-height:1.5;color:#1e293b;background:radial-gradient(1100px 460px at 8% -12%,#dbeafe 0,transparent 60%),radial-gradient(900px 420px at 100% -4%,#e6e2ff 0,transparent 55%),#f3f6fb}
 .hero{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 16px}
@@ -3389,12 +3428,13 @@ function renderTasks(d){
   lastStatus=d;
   qCount.textContent=d.queue_total||0;dCount.textContent=d.completed_total||0;
   let q=d.queue||[];
-  queueList.innerHTML=q.length?q.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+(t.status==='running'?'run':'wait')+'">'+(t.status==='running'?'运行中':'排队中')+'</span>'+esc((t.lib?t.lib+' / ':'')+t.name)+'</div>').join(''):'<div class="empty">暂无待处理任务</div>';
+  queueList.innerHTML=q.length?q.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+(t.status==='running'?'run':'wait')+'">'+(t.status==='running'?'运行中':'排队中')+'</span>'+viaTag(t.via)+esc((t.lib?t.lib+' / ':'')+t.name)+'</div>').join(''):'<div class="empty">暂无待处理任务</div>';
   const rec=d.recent_ok||[];
-  recentList.innerHTML=rec.length?rec.map(t=>'<div class="taskrow recentrow" title="'+esc(t.name)+'">'+stTag(t.status)+'<span class="dname">'+esc((t.lib?t.lib+' / ':'')+t.name)+'</span>'+(t.count?'<span class="dcount">'+t.count+'条</span>':'')+'<span class="rowtime">'+esc(t.ts||'')+'</span></div>').join(''):'<div class="empty">暂无最近下载成功记录</div>';
+  recentList.innerHTML=rec.length?rec.map(t=>'<div class="taskrow recentrow" title="'+esc(t.name)+'">'+stTag(t.status)+viaTag(t.via)+'<span class="dname">'+esc((t.lib?t.lib+' / ':'')+t.name)+'</span>'+(t.count?'<span class="dcount">'+t.count+'条</span>':'')+'<span class="rowtime">'+esc(t.ts||'')+'</span></div>').join(''):'<div class="empty">暂无最近下载成功记录</div>';
   renderDone(d);
 }
 function stTag(s){return '<span class="st '+esc(s)+'">'+esc(ST[s]||s)+'</span>';}
+function viaTag(v){if(!v)return '';const c=v.indexOf('API')>=0?(v.indexOf('+')>=0?'both':'api'):(v.indexOf('实时')>=0?'watch':'');return '<span class="viatag '+c+'" title="发现渠道：'+esc(v)+'">'+esc(v)+'</span>';}
 function renderDone(d){
   const el=document.getElementById('doneList');
   const st=el.scrollTop;
@@ -3413,12 +3453,12 @@ function renderDone(d){
     list.forEach(g=>{
       if(!g.has_ep){
         const e=(g.episodes||[])[0]||{};
-        inner+='<div class="taskrow doneitem" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+'<span class="dname">'+esc(e.name||g.series)+'</span>'+(e.count?'<span class="dcount">'+e.count+'条</span>':'')+'<span class="rowtime">'+esc(e.ts||'')+'</span></div>';
+        inner+='<div class="taskrow doneitem" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+viaTag(e.via)+'<span class="dname">'+esc(e.name||g.series)+'</span>'+(e.count?'<span class="dcount">'+e.count+'条</span>':'')+'<span class="rowtime">'+esc(e.ts||'')+'</span></div>';
         return;
       }
       const open=openGroups.has(g.key);
       const badge=g.ok===g.total?'<span class="st ok">已完成</span>':'<span class="st part">'+g.ok+'/'+g.total+' 成功</span>';
-      const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
+      const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+viaTag(e.via)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
       inner+='<div class="grp'+(open?' open':'')+'" data-key="'+esc(g.key)+'">'+
         '<div class="grphead" data-key="'+esc(g.key)+'"><span class="caret">▶</span>'+badge+
         '<span class="grpname">'+esc(g.series)+'</span>'+
