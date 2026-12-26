@@ -56,5 +56,9 @@
   "moviepilot": {
     "base": "",
     "api_key": ""
+  },
+  "auth": {
+    "username": "666",
+    "password": "666"
   }
 }

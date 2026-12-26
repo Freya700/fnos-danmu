@@ -19,6 +19,7 @@ import concurrent.futures
 import difflib
 import gzip
 import hashlib
+import hmac
 import html
 import http.server
 import json
@@ -2936,6 +2937,136 @@ def watch_loop(cfg, cache):
         log("实时监控模式已停止")
 
 
+# ------------------------------------------------------------ Auth & Icon ----
+AUTH_COOKIE = "fnos_danmu_sid"
+AUTH_SESSIONS = {}          # sid -> 过期时间（内存会话，容器重启后需重新登录）
+AUTH_LOCK = threading.Lock()
+AUTH_TTL = 7 * 86400
+AUTH_SALT = "fnos-danmu-v1"
+
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#60a5fa"/><stop offset=".52" stop-color="#3b82f6"/><stop offset="1" stop-color="#4f46e5"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="url(#g)"/><g fill="#fff" opacity=".28"><rect x="6" y="11" width="30" height="4" rx="2"/><rect x="30" y="48" width="28" height="4" rx="2"/><rect x="42" y="18" width="16" height="3" rx="1.5"/></g><text x="32" y="44" text-anchor="middle" font-family="Microsoft YaHei,PingFang SC,Noto Sans CJK SC,sans-serif" font-size="36" font-weight="800" fill="#fff" paint-order="stroke" stroke="#1d4ed8" stroke-width="1.2" stroke-opacity=".25">弹</text></svg>"""
+
+
+def auth_hash(pwd):
+    return hashlib.sha256((AUTH_SALT + ":" + str(pwd or "")).encode("utf-8")).hexdigest()
+
+
+def ensure_auth(cfg):
+    """确保配置中存在登录账号密码（默认均为 666）；返回是否发生了初始化写入"""
+    a = cfg.get("auth")
+    if not isinstance(a, dict):
+        a = {}
+    changed = False
+    if not str(a.get("username") or "").strip():
+        a["username"] = "666"
+        changed = True
+    if not a.get("password_hash"):
+        a["password_hash"] = auth_hash(a.get("password") or "666")
+        a.pop("password", None)
+        changed = True
+    elif "password" in a:
+        a.pop("password", None)
+        changed = True
+    cfg["auth"] = a
+    return changed
+
+
+def auth_check(cfg, username, password):
+    ensure_auth(cfg)
+    a = cfg.get("auth") or {}
+    u_ok = str(username or "") == str(a.get("username") or "666")
+    p_ok = hmac.compare_digest(auth_hash(password), str(a.get("password_hash") or ""))
+    return u_ok and p_ok
+
+
+def new_auth_session():
+    sid = uuid.uuid4().hex + uuid.uuid4().hex[:16]
+    now = time.time()
+    with AUTH_LOCK:
+        for k in list(AUTH_SESSIONS):
+            if AUTH_SESSIONS[k] < now:
+                AUTH_SESSIONS.pop(k, None)
+        AUTH_SESSIONS[sid] = now + AUTH_TTL
+    return sid
+
+
+def session_valid(raw_cookie):
+    sid = ""
+    for part in (raw_cookie or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == AUTH_COOKIE:
+            sid = v.strip().strip('"')
+            break
+    if not sid:
+        return False
+    with AUTH_LOCK:
+        exp = AUTH_SESSIONS.get(sid)
+        if exp and exp > time.time():
+            return True
+        AUTH_SESSIONS.pop(sid, None)
+    return False
+
+
+def login_page():
+    return r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 · 飞牛弹幕下载器</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:28px 18px;color:#1e293b;background:radial-gradient(900px 420px at 8% -12%,#dbeafe 0,transparent 60%),radial-gradient(760px 380px at 100% -4%,#e6e2ff 0,transparent 55%),#f3f6fb;position:relative}
+body::after{content:"";position:absolute;inset:0;pointer-events:none;background-image:radial-gradient(#cbd5e1 .7px,transparent .7px);background-size:22px 22px;opacity:.35}
+.card{position:relative;z-index:1;width:100%;max-width:392px;background:#fff;border:1px solid #e6ecf3;border-radius:20px;padding:34px 34px 28px;box-shadow:0 2px 4px rgba(15,23,42,.03),0 24px 60px -28px rgba(15,23,42,.28)}
+.logo{width:72px;height:72px;display:block;margin:0 auto 16px;border-radius:18px;filter:drop-shadow(0 8px 16px rgba(37,99,235,.28))}
+h1{text-align:center;font-size:21px;font-weight:800;color:#0f172a;margin:0 0 5px;letter-spacing:-.3px}
+.sub{text-align:center;font-size:12.5px;color:#64748b;margin:0 0 24px}
+.fld{display:block;margin-bottom:14px}
+.fld span{display:block;font-size:12.5px;font-weight:600;color:#334155;margin:0 0 6px}
+.inp{position:relative}
+.inp input{width:100%;padding:11px 13px 11px 40px;border:1px solid #d9e2ec;border-radius:10px;font-size:13.5px;background:#fff;color:#1e293b;outline:none;font-family:inherit;transition:border-color .15s,box-shadow .15s}
+.inp input:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(59,130,246,.16)}
+.inp svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:17px;height:17px;color:#94a3b8}
+button{width:100%;padding:12px;border:0;border-radius:10px;background:linear-gradient(135deg,#3b82f6,#2563eb);color:#fff;font-size:14px;font-weight:700;cursor:pointer;margin:6px 0 0;box-shadow:0 4px 12px rgba(37,99,235,.3);transition:transform .12s,filter .12s}
+button:hover{filter:brightness(1.05);transform:translateY(-1px)}
+button:disabled{opacity:.6;cursor:not-allowed;transform:none}
+.err{display:none;margin:12px 0 0;padding:9px 12px;border-radius:9px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:12.5px}
+.err.show{display:block}
+.hint{margin:18px 0 0;padding-top:14px;border-top:1px dashed #e2e8f0;text-align:center;font-size:12px;color:#64748b;line-height:1.7}
+.hint code{background:#eff6ff;color:#1d4ed8;padding:1px 6px;border-radius:5px;font-size:12px;font-weight:700}
+.foot{text-align:center;margin-top:14px;font-size:11px;color:#94a3b8}
+</style></head><body>
+<form class="card" id="f" onsubmit="return doLogin(event)">
+<img class="logo" src="/favicon.svg" alt="弹">
+<h1>飞牛弹幕下载器</h1>
+<p class="sub">登录后管理影视库弹幕下载与服务设置</p>
+<label class="fld"><span>账号</span><div class="inp">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>
+<input id="u" type="text" placeholder="请输入账号" autocomplete="username" autofocus></div></label>
+<label class="fld"><span>密码</span><div class="inp">
+<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>
+<input id="p" type="password" placeholder="请输入密码" autocomplete="current-password"></div></label>
+<button id="btn" type="submit">登 录</button>
+<div class="err" id="err"></div>
+<div class="hint">首次使用默认账号 <code>666</code> · 密码 <code>666</code><br>登录后可在页面底部「登录账号与密码」中修改</div>
+<div class="foot">fnos-danmu · 飞牛影视弹幕服务</div>
+</form>
+<script>
+function doLogin(e){
+  e.preventDefault();
+  const err=document.getElementById('err'), btn=document.getElementById('btn');
+  err.classList.remove('show'); btn.disabled=true; btn.textContent='登录中…';
+  fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({username:document.getElementById('u').value.trim(),password:document.getElementById('p').value})})
+  .then(r=>r.json()).then(d=>{
+    if(d.ok){location.reload();return;}
+    err.textContent=d.msg||'账号或密码错误，请重新输入'; err.classList.add('show');
+    btn.disabled=false; btn.textContent='登 录';
+  }).catch(()=>{err.textContent='请求失败，请稍后重试';err.classList.add('show');btn.disabled=false;btn.textContent='登 录';});
+  return false;
+}
+</script></body></html>"""
+
+
 # ------------------------------------------------------------ Web UI ----
 
 def make_handler(cfg, cache, state):
@@ -2967,15 +3098,34 @@ def make_handler(cfg, cache, state):
         def log_message(self, fmt, *args):
             pass
 
-        def _send(self, body, ctype="text/html; charset=utf-8", code=200):
+        def _send(self, body, ctype="text/html; charset=utf-8", code=200, extra=None):
             data = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(data)
 
+        def _authed(self):
+            return session_valid(self.headers.get("Cookie", ""))
+
+        def _deny(self):
+            self._send(json.dumps({"ok": False, "msg": "未登录，请先登录", "need_login": True},
+                                  ensure_ascii=False), "application/json; charset=utf-8", 401)
+
         def do_GET(self):
+            if self.path.startswith("/favicon.svg"):
+                self._send(FAVICON_SVG, "image/svg+xml; charset=utf-8",
+                           extra={"Cache-Control": "public, max-age=86400"})
+                return
+            if not self._authed():
+                if self.path.startswith("/api/"):
+                    self._deny()
+                else:
+                    self._send(login_page())
+                return
             if self.path.startswith("/api/fs_list"):
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 raw = (q.get("path") or [""])[0].strip()
@@ -3056,6 +3206,7 @@ def make_handler(cfg, cache, state):
                              "username": (cfg.get("fnos") or {}).get("username", ""),
                              "has_password": bool((cfg.get("fnos") or {}).get("password")),
                              "connected": bool((cfg.get("fnos") or {}).get("connected"))},
+                    "auth_username": (cfg.get("auth") or {}).get("username", "666"),
                     "moviepilot": {"base": (cfg.get("moviepilot") or {}).get("base", ""),
                                    "has_key": bool((cfg.get("moviepilot") or {}).get("api_key")),
                                    "connected": bool((cfg.get("moviepilot") or {}).get("connected")),
@@ -3064,7 +3215,9 @@ def make_handler(cfg, cache, state):
                 return
             html_page = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>飞牛弹幕下载器</title><style>
+<title>飞牛弹幕下载器</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
 *{box-sizing:border-box}
 body{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;max-width:1120px;margin:24px auto;padding:0 20px;background:#f6f7f9;color:#1f2937}
 h1{font-size:21px;margin:0 0 4px} h2{font-size:15px;margin:0 0 10px}
@@ -3274,7 +3427,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .modal .primary:hover{filter:brightness(1.05)}
 @media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}.leftstack{height:auto}.leftpart .listbox{height:min(26vh,240px)}.libs{grid-template-columns:1fr}}
 </style></head><body>
-<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><span class="tag">fnOS · Emby · PotPlayer</span></div>
+<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><div style="display:flex;align-items:center;gap:10px"><span class="tag">fnOS · Emby · PotPlayer</span><button class="secondary" onclick="logout()" style="margin:0">退出登录</button></div></div>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
 <span class="muted">暂停后停止定时与手动弹幕下载，Web 管理页仍可访问</span>
 <button id="svcBtn" class="secondary" onclick="toggleService()">暂停服务</button></div>
@@ -3354,6 +3507,16 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <div class="leftpart rpart"><div class="listcol-title"><span class="dot green"></span>最近下载成功（10 条）</div><div id="recentList" class="listbox"></div></div>
 </div>
 <div><div class="listcol-title"><span class="dot green"></span>已完成（按影视库分组 · 点剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
+</div></div>
+
+<div class="card"><h2>⑥ 登录账号与密码</h2>
+<p class="muted">管理界面默认账号与密码均为 <b>666</b>，建议首次登录后修改。修改需验证当前密码，保存后立即生效，当前登录状态保持有效。</p>
+<div class="fields">
+<label>当前密码 <input type="password" id="authOld" placeholder="验证身份" autocomplete="current-password" style="width:130px"></label>
+<label>新账号 <input type="text" id="authUser" placeholder="留空沿用当前账号" autocomplete="username" style="width:150px"></label>
+<label>新密码 <input type="password" id="authNew" placeholder="至少 3 位" autocomplete="new-password" style="width:130px"></label>
+<label>确认新密码 <input type="password" id="authNew2" placeholder="再次输入" autocomplete="new-password" style="width:130px"></label>
+<button onclick="saveAuth()">保存并生效</button><span id="authMsg" class="feedback"></span>
 </div></div>
 
 <div id="dirModal" class="modal-mask">
@@ -3506,7 +3669,7 @@ document.getElementById('dirGoBtn').addEventListener('click',()=>dirGo(document.
 document.getElementById('dirPath').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();dirGo(e.target.value.trim());}});
 document.getElementById('dirModal').addEventListener('click',e=>{if(e.target.id==='dirModal')closeDirPicker();});
 function selectAll(on){document.querySelectorAll('.lib input').forEach(x=>x.checked=on);}
-function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
+function refresh(){fetch('/api/status').then(r=>{if(r.status===401){location.reload();throw new Error('未登录');}return r.json();}).then(d=>{
   setServiceUI(d.service_enabled!==false);
   stat.innerHTML='<div class="stat-item"><span>已生成 ASS</span><b>'+d.ass_files+'</b></div>'+
     '<div class="stat-item"><span>弹幕总数</span><b>'+d.comments+'</b></div>'+
@@ -3516,6 +3679,7 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
     '<div class="stat-item"><span>扫盘方式</span><b>'+(d.scan_mode==='realtime'?('实时监控'+(d.watch&&d.watch.active?'（监听'+d.watch.files+'个文件）':'')):('定时 · '+fmtInterval(d.scan_interval_min)))+'</b></div>'+
     '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
+  document.getElementById('authUser').placeholder='当前：'+(d.auth_username||'666')+'（留空不修改）';
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
     if(d.ass)area.value=d.ass.area||'full';
     ['speed','font_size','opacity','duration'].forEach(k=>{if(d.ass&&d.ass[k]!==undefined)document.getElementById(k).value=d.ass[k];});
@@ -3541,6 +3705,25 @@ function start(full){if(!serviceEnabled){msg.textContent='服务已暂停，请�
     body:JSON.stringify({full:!!full,libs:libs,force:document.getElementById('force').checked})})
   .then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});}
 function feedback(el,text,ok){el.textContent=text;el.title=text;el.className='feedback '+(ok?'ok':'err');}
+function logout(){fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(()=>location.reload());}
+function saveAuth(){
+  const oldp=document.getElementById('authOld').value;
+  const u=document.getElementById('authUser').value.trim();
+  const p=document.getElementById('authNew').value;
+  const p2=document.getElementById('authNew2').value;
+  if(p!==p2){feedback(authMsg,'两次输入的新密码不一致',false);return;}
+  fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({old_password:oldp,username:u,password:p})})
+  .then(r=>r.json()).then(d=>{
+    feedback(authMsg,d.msg,d.ok);
+    if(d.ok){
+      document.getElementById('authOld').value='';
+      document.getElementById('authNew').value='';
+      document.getElementById('authNew2').value='';
+      refresh();
+    }
+  }).catch(()=>feedback(authMsg,'请求失败，请稍后重试',false));
+}
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
 const ST={running:'运行中',queued:'排队中',ok:'新弹幕',exists:'已有',skip:'跳过',miss:'未找到','no-title':'无片名'};
 function renderTasks(d){
@@ -3656,6 +3839,65 @@ refresh();setInterval(refresh,4000);
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(length).decode("utf-8", "replace") if length else "{}"
+            if self.path == "/api/login":
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    d = {}
+                if auth_check(cfg, d.get("username"), d.get("password")):
+                    sid = new_auth_session()
+                    ck = "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (AUTH_COOKIE, sid, AUTH_TTL)
+                    self._send(json.dumps({"ok": True, "msg": "登录成功"}, ensure_ascii=False),
+                               "application/json; charset=utf-8", extra={"Set-Cookie": ck})
+                else:
+                    self._send(json.dumps({"ok": False, "msg": "账号或密码错误，请重新输入"},
+                                          ensure_ascii=False), "application/json; charset=utf-8", 401)
+                return
+            if not self._authed():
+                self._deny()
+                return
+            if self.path == "/api/logout":
+                sid = ""
+                for part in self.headers.get("Cookie", "").split(";"):
+                    k, _, v = part.strip().partition("=")
+                    if k == AUTH_COOKIE:
+                        sid = v.strip().strip('"')
+                        break
+                with AUTH_LOCK:
+                    AUTH_SESSIONS.pop(sid, None)
+                ck = "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" % AUTH_COOKIE
+                self._send(json.dumps({"ok": True, "msg": "已退出登录"}, ensure_ascii=False),
+                           "application/json; charset=utf-8", extra={"Set-Cookie": ck})
+                return
+            if self.path == "/api/auth":
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    d = {}
+                a = cfg.get("auth") or {}
+                old_pwd = d.get("old_password") or ""
+                if not hmac.compare_digest(auth_hash(old_pwd), str(a.get("password_hash") or "")):
+                    self._send(json.dumps({"ok": False, "msg": "当前密码不正确"}, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                    return
+                new_user = str(d.get("username") or a.get("username") or "").strip()
+                new_pwd = d.get("password") or ""
+                if len(new_user) < 2:
+                    self._send(json.dumps({"ok": False, "msg": "新账号至少 2 个字符"}, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                    return
+                if len(new_pwd) < 3:
+                    self._send(json.dumps({"ok": False, "msg": "新密码至少 3 位"}, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                    return
+                a["username"] = new_user
+                a["password_hash"] = auth_hash(new_pwd)
+                cfg["auth"] = a
+                save_config(CONFIG_PATH, cfg)
+                log("登录账号已更新：" + new_user)
+                self._send(json.dumps({"ok": True, "msg": "账号密码已更新，当前登录保持有效"},
+                                      ensure_ascii=False), "application/json; charset=utf-8")
+                return
             if self.path == "/api/service":
                 try:
                     d = json.loads(body)
@@ -4050,7 +4292,8 @@ def main():
     META = {k[1:]: v for k, v in cache.items() if k.startswith("@")}
     ch1 = init_scan_settings(cfg, args.interval if args.daemon else None)
     ch2 = init_lib_fields(cfg)
-    if ch1 or ch2 or fresh_cfg:
+    ch3 = ensure_auth(cfg)
+    if ch1 or ch2 or ch3 or fresh_cfg:
         save_config(CONFIG_PATH, cfg)
     restore_done(cache, cfg)
 
