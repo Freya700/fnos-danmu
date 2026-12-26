@@ -47,7 +47,7 @@ SCAN_LOCK = threading.Lock()
 SCAN_STOP = threading.Event()
 WEB_STATE = {"running": False, "restyle_running": False}
 LAST_DISCOVER = {"ts": 0.0, "mode": "local", "api": False, "api_files": 0, "queued": 0}
-WATCH_STATE = {"active": False, "files": 0, "pending": 0, "dirs": 0, "last_event": ""}
+WATCH_STATE = {"active": False, "engine": "inotify", "files": 0, "pending": 0, "dirs": 0, "watches": 0, "last_event": ""}
 LIB_SYNC_LOCK = threading.Lock()
 LAST_LIB_SYNC = {"ts": 0.0, "at": "", "added": [], "removed": [], "changed": []}
 TASK_LOCK = threading.Lock()
@@ -2957,22 +2957,253 @@ def _video_snapshot(dirs):
     return snap
 
 
-def watch_loop(cfg, cache):
-    """实时监控模式：每约 2 秒比对所选影视库目录，发现新视频或文件变化后等待写入稳定再自动下载；
-    服务暂停或切回定时模式时自动退出；切换所选影视库后重新建立基线。"""
+# ------------------------------------------------------- inotify engine ----
+# Linux inotify 常量（只在本引擎内使用 ctypes，无第三方依赖）
+IN_ATTRIB      = 0x00000004
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_FROM  = 0x00000040
+IN_MOVED_TO    = 0x00000080
+IN_CREATE      = 0x00000100
+IN_DELETE      = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF   = 0x00000800
+IN_Q_OVERFLOW  = 0x00004000
+IN_IGNORED     = 0x00008000
+IN_ISDIR       = 0x40000000
+IN_NONBLOCK    = 0x00000800
+IN_CLOEXEC     = 0x00080000
+INO_WATCH_MASK = (IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_MOVED_TO | IN_MOVED_FROM
+                  | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_Q_OVERFLOW)
+
+
+class Inotify:
+    """标准库 ctypes 封装的 Linux inotify：仅在目录内容变化时由内核主动推送事件，空闲零 IO。"""
+
+    def __init__(self):
+        import ctypes
+        import ctypes.util
+        import errno
+        if not sys.platform.startswith("linux"):
+            raise RuntimeError("仅 Linux 支持 inotify")
+        self.errno = errno
+        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        self.libc.inotify_init1.argtypes = [ctypes.c_int]
+        self.libc.inotify_init1.restype = ctypes.c_int
+        self.libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self.libc.inotify_add_watch.restype = ctypes.c_int
+        self.libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        self.libc.inotify_rm_watch.restype = ctypes.c_int
+        self.ctypes = ctypes
+        self.fd = self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if self.fd < 0:
+            raise OSError(self.ctypes.get_errno(), "inotify_init1 失败")
+        self.wd2path = {}
+        self.path2wd = {}
+        self.ignored = set()
+
+    def add_dir(self, path):
+        p = os.path.abspath(path)
+        if p in self.path2wd or p in self.ignored:
+            return 0
+        wd = self.libc.inotify_add_watch(self.fd, p.encode("utf-8"), INO_WATCH_MASK)
+        if wd < 0:
+            err = self.ctypes.get_errno()
+            if err in (self.errno.ENOENT, self.errno.ENOTDIR, self.errno.EACCES, self.errno.EPERM):
+                self.ignored.add(p)
+                return 0
+            raise OSError(err, "inotify_add_watch 失败: %s" % p)
+        self.wd2path[wd] = p
+        self.path2wd[p] = wd
+        return 1
+
+    def add_tree(self, root):
+        root = os.path.abspath(root)
+        n = self.add_dir(root)
+        for cur, dirs, _ in os.walk(root):
+            for d in list(dirs):
+                n += self.add_dir(os.path.join(cur, d))
+        return n
+
+    def remove_path(self, path):
+        wd = self.path2wd.pop(path, None)
+        if wd is not None:
+            self.wd2path.pop(wd, None)
+            try:
+                self.libc.inotify_rm_watch(self.fd, wd)
+            except OSError:
+                pass
+
+    def remove_tree(self, root):
+        root = os.path.abspath(root)
+        for p in [k for k in self.path2wd if k == root or k.startswith(root + os.sep)]:
+            self.remove_path(p)
+
+    def read(self, timeout=1.0):
+        import select
+        import struct
+        try:
+            r, _, _ = select.select([self.fd], [], [], timeout)
+        except (OSError, ValueError):
+            return []
+        if not r:
+            return []
+        try:
+            data = os.read(self.fd, 256 * 1024)
+        except OSError:
+            return []
+        out = []
+        off = 0
+        while off + 16 <= len(data):
+            wd, mask, cookie, ln = struct.unpack_from("iIII", data, off)
+            off += 16
+            name = data[off:off + ln].split(b"\0", 1)[0].decode("utf-8", "replace") if ln else ""
+            off += ln
+            out.append((wd, mask, name))
+        return out
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+        self.wd2path.clear()
+        self.path2wd.clear()
+
+
+def _watch_loop_inotify(cfg, cache, settle):
+    """inotify 事件驱动实时监控：空闲时不轮询、不 stat、不访问媒体目录，允许硬盘正常休眠。"""
+    ino = Inotify()
+    dirs = ()
+    snap = {}          # 启动时一次基线：绝对路径 -> (mtime, size)，之后仅随事件局部更新
+    pending = {}       # 待稳定后复核的视频 -> {"changed": ts}
+    last_lib_sync = time.time()
+    last_overflow = 0.0
+    WATCH_STATE.update({"active": True, "engine": "inotify", "files": 0, "pending": 0,
+                        "dirs": 0, "watches": 0, "last_event": ""})
+    log("实时监控已启动（Linux inotify 事件驱动）：空闲零轮询、不访问媒体目录，不阻止硬盘休眠")
+    try:
+        while cfg.get("service_enabled", True) and normalize_scan_mode(cfg.get("scan_mode")) == "realtime":
+            # 每 30 分钟核对一次飞牛影视库与所选库配置；空闲期间不做任何目录遍历或 stat
+            if time.time() - last_lib_sync >= 1800:
+                last_lib_sync = time.time()
+                try:
+                    synced = sync_fnos_libraries(cfg, reason="watch")
+                except Exception as e:
+                    synced = {"ok": False, "msg": "同步影视库异常: %s" % e}
+                names, cur_dirs = resolve_libs(cfg, None)
+                cur_dirs = tuple(os.path.abspath(d) for d in cur_dirs if os.path.isdir(d))
+                lib_changed = bool(synced.get("added") or synced.get("changed") or synced.get("removed"))
+                if lib_changed or cur_dirs != dirs:
+                    log("实时监控：影视库或所选目录发生变化，补扫一轮后重建 inotify 监听")
+                    run_scan(cfg, cache, recent_days=cfg.get("recent_days", 7))
+                    ino.close(); ino = Inotify()
+                    dirs = (); pending.clear()
+                    continue
+            if not dirs:
+                names, dirs = resolve_libs(cfg, None)
+                dirs = tuple(os.path.abspath(d) for d in dirs if os.path.isdir(d))
+                if not dirs:
+                    WATCH_STATE.update({"files": 0, "pending": 0, "dirs": 0, "watches": 0})
+                    time.sleep(2.0)
+                    continue
+                for d in dirs:
+                    ino.add_tree(d)
+                snap = _video_snapshot(dirs)
+                pending.clear()
+                WATCH_STATE.update({"files": len(snap), "pending": 0, "dirs": len(dirs), "watches": len(ino.wd2path)})
+                log("inotify 就绪：%d 个影视库目录、%d 个监听子目录、%d 个视频基线（此后仅在文件变化时触发）" % (
+                    len(dirs), len(ino.wd2path), len(snap)))
+            events = ino.read(timeout=1.0)
+            now = time.time()
+            overflow = False
+            for wd, mask, name in events:
+                if mask & IN_Q_OVERFLOW:
+                    overflow = True
+                    continue
+                if mask & IN_IGNORED:
+                    ino.wd2path.pop(wd, None)
+                    continue
+                base = ino.wd2path.get(wd)
+                if not base:
+                    continue
+                full = os.path.abspath(os.path.join(base, name)) if name else base
+                if (mask & IN_ISDIR) and (mask & (IN_CREATE | IN_MOVED_TO)):
+                    # 新建/移入目录：立刻挂 watch，并把目录中已存在的视频纳入待处理，避免漏掉挂载前的写入
+                    ino.add_tree(full)
+                    for p in _video_snapshot([full]):
+                        if p not in snap:
+                            pending[p] = {"changed": now}
+                    WATCH_STATE["watches"] = len(ino.wd2path)
+                    WATCH_STATE["last_event"] = time.strftime("%H:%M:%S")
+                elif mask & (IN_DELETE_SELF | IN_MOVE_SELF):
+                    ino.remove_tree(full)
+                    for p in [k for k in pending if k == full or k.startswith(full + os.sep)]:
+                        pending.pop(p, None)
+                    snap.pop(full, None)
+                    WATCH_STATE["watches"] = len(ino.wd2path)
+                elif mask & (IN_DELETE | IN_MOVED_FROM):
+                    pending.pop(full, None)
+                    snap.pop(full, None)
+                elif ((mask & (IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO | IN_ATTRIB))
+                      and os.path.splitext(full)[1].lower() in VIDEO_EXT):
+                    rec = pending.get(full)
+                    if not rec or (mask & IN_CLOSE_WRITE):
+                        pending[full] = {"changed": now}  # 写入完成，重新起算防抖
+                    else:
+                        rec["changed"] = now
+                    WATCH_STATE["last_event"] = time.strftime("%H:%M:%S")
+            if overflow and now - last_overflow > 30:
+                last_overflow = now
+                log("inotify 事件队列溢出，重建基线并补查遗漏文件")
+                cur = _video_snapshot(dirs)
+                for p, sig in cur.items():
+                    if snap.get(p) != sig:
+                        pending[p] = {"changed": now}
+                snap = cur
+            # 仅对已触发事件且稳定超过 settle 秒的文件做 stat，不遍历全库
+            ready = []
+            for p, rec in list(pending.items()):
+                if now - rec["changed"] < settle:
+                    continue
+                pending.pop(p, None)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    snap.pop(p, None)
+                    continue
+                sig = (round(st.st_mtime, 3), st.st_size)
+                if snap.get(p) != sig:
+                    snap[p] = sig
+                    ready.append(p)
+            if ready:
+                names2 = "、".join(os.path.basename(p) for p in ready[:3])
+                log("inotify 发现 %d 个新视频/变更文件，开始下载弹幕：%s%s" % (
+                    len(ready), names2, " 等" if len(ready) > 3 else ""))
+                res = run_scan(cfg, cache, recent_days=None, explicit_files=ready)
+                if res is None:
+                    for p in ready:
+                        pending[p] = {"changed": time.time() - settle}
+            WATCH_STATE["pending"] = len(pending)
+            WATCH_STATE["files"] = len(snap)
+    finally:
+        ino.close()
+        WATCH_STATE.update({"active": False, "pending": 0})
+        log("实时监控模式已停止")
+
+
+def _watch_loop_poll(cfg, cache, settle):
+    """回退方案：每约 2 秒比对所选影视库目录（inotify 不可用时启用）。"""
     poll = max(1.0, min(10.0, float(cfg.get("watch_poll_sec", 2.0) or 2.0)))
-    settle = max(2.0, min(60.0, float(cfg.get("watch_settle_sec", 4.0) or 4.0)))
     last_dirs = None
     snap = {}
     pending = {}
     last_lib_sync = time.time()
-    WATCH_STATE.update({"active": True, "files": 0, "pending": 0, "dirs": 0, "last_event": ""})
-    log("实时监控模式已启动：每 %.1f 秒检查所选影视库的新增/变化文件" % poll)
+    WATCH_STATE.update({"active": True, "engine": "poll", "files": 0, "pending": 0, "dirs": 0, "watches": 0, "last_event": ""})
+    log("实时监控模式已启动（目录轮询回退）：每 %.1f 秒检查所选影视库的新增/变化文件" % poll)
     try:
         while cfg.get("service_enabled", True) and normalize_scan_mode(cfg.get("scan_mode")) == "realtime":
             names, dirs = resolve_libs(cfg, None)
             dirs = tuple(os.path.abspath(d) for d in dirs if os.path.isdir(d))
-            # 实时监控期间每 5 分钟同步一次飞牛影视库，新建的库会自动加入监听并补扫
             if time.time() - last_lib_sync >= 300:
                 last_lib_sync = time.time()
                 try:
@@ -3014,7 +3245,6 @@ def watch_loop(cfg, cache):
                     len(ready), names2, " 等" if len(ready) > 3 else ""))
                 res = run_scan(cfg, cache, recent_days=None, explicit_files=ready)
                 if res is None:
-                    # 正有其他扫描在跑：放回待处理，稍后重试
                     for p in ready:
                         if p in cur:
                             pending[p] = {"sig": cur[p], "changed": time.time() - settle}
@@ -3024,6 +3254,16 @@ def watch_loop(cfg, cache):
     finally:
         WATCH_STATE.update({"active": False, "pending": 0})
         log("实时监控模式已停止")
+
+
+def watch_loop(cfg, cache):
+    """实时监控入口：优先 Linux inotify 事件驱动，不可用时自动回退目录轮询。"""
+    settle = max(2.0, min(60.0, float(cfg.get("watch_settle_sec", 4.0) or 4.0)))
+    try:
+        _watch_loop_inotify(cfg, cache, settle)
+    except Exception as e:
+        log("inotify 初始化失败（%s），回退目录轮询实时监控" % e)
+        _watch_loop_poll(cfg, cache, settle)
 
 
 # ------------------------------------------------------------ Auth & Icon ----
@@ -3566,7 +3806,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 </div>
 
 <div class="card"><h2>本地扫盘设置（定时扫描 / 实时监控）</h2>
-<p class="muted">作用于「服务开启」状态：<b>定时扫描</b>按设定间隔自动扫描所选影视库的新视频（增量近 7 天）；<b>实时监控</b>会持续检查所选影视库目录，新文件写入完成后约 4 秒自动开始下载弹幕，适合追更。服务暂停时两者都不运行；切换实时监控时会先补扫一轮增量。</p>
+<p class="muted">作用于「服务开启」状态：<b>定时扫描</b>按设定间隔自动扫描所选影视库的新视频（增量近 7 天）；<b>实时监控</b>使用 Linux inotify 事件监听，空闲时零轮询、不访问媒体目录、不阻止硬盘休眠，新文件写入完成后约 4 秒自动下载弹幕，适合追更。服务暂停时两者都不运行；切换实时监控时会先补扫一轮增量。</p>
 <div class="fields">
 <label>扫盘方式 <select id="scan_mode" onchange="scanModeUI()" style="padding:6px 8px;border:1px solid #d9e2ec;border-radius:8px;font-size:13px;background:#fff"><option value="interval">定时扫描</option><option value="realtime">实时监控</option></select></label>
 <label>定时间隔 <input type="number" id="scan_interval_min" min="1" max="10080" step="1" list="intervalOpts" style="width:96px"> 分钟</label>
@@ -3641,7 +3881,7 @@ function scanModeUI(){
   const inp=document.getElementById('scan_interval_min');
   inp.disabled=(m!=='interval');
   document.getElementById('scanHint').textContent=(m==='realtime')
-    ?'实时监控：约每 2 秒检查所选影视库目录，新文件写入稳定约 4 秒后自动下载弹幕；切换到实时监控时会先补扫一轮增量。'
+    ?'实时监控（inotify 事件驱动）：空闲时零轮询、不读媒体目录、不影响硬盘休眠；新文件写入完成后约 4 秒自动下载弹幕，切换到实时监控时会先补扫一轮增量。'
     :'定时扫描：每隔上方设定的分钟数扫描一次所选影视库（增量近 7 天），例如 360 分钟 = 6 小时；服务暂停期间不计时。';
 }
 function saveScan(){
@@ -3779,7 +4019,7 @@ function refresh(){fetch('/api/status').then(r=>{if(r.status===401){location.rel
     '<div class="stat-item"><span>下载状态</span><b>'+(d.running?'运行中':'空闲')+'</b></div>'+
     '<div class="stat-item"><span>重排状态</span><b>'+(d.restyle_running?'进行中':'空闲')+'</b></div>'+
     '<div class="stat-item"><span>新增检测</span><b>'+((d.discover&&d.discover.moviepilot)?('MoviePilot + 飞牛API + 本地'):((d.discover&&d.discover.api)?('飞牛API + 本地'):'本地目录'))+'</b></div>'+
-    '<div class="stat-item"><span>扫盘方式</span><b>'+(d.scan_mode==='realtime'?('实时监控'+(d.watch&&d.watch.active?'（监听'+d.watch.files+'个文件）':'')):('定时 · '+fmtInterval(d.scan_interval_min)))+'</b></div>'+
+    '<div class="stat-item"><span>扫盘方式</span><b>'+(d.scan_mode==='realtime'?('实时监控'+(d.watch&&d.watch.active?('（'+(d.watch.engine==='inotify'?'inotify · '+d.watch.watches+' 个监听目录':'目录轮询 · '+d.watch.files+' 个文件')+'）'):'')):('定时 · '+fmtInterval(d.scan_interval_min)))+'</b></div>'+
     '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
