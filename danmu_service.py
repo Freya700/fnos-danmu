@@ -3034,6 +3034,13 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .viatag.api{background:#ecfdf5;color:#047857;border-color:#d1fae5}
 .viatag.both{background:#eff6ff;color:#1d4ed8;border-color:#dbeafe}
 .viatag.watch{background:#fffbeb;color:#b45309;border-color:#fef3c7}
+.plattag{font-size:10px;line-height:1.4;padding:1px 6px;border-radius:99px;background:#f1f5f9;color:#475569;border:1px solid #e2e8f0;flex-shrink:0;white-space:nowrap;font-weight:600}
+.plattag.bilibili{background:#fff1f2;color:#e11d48;border-color:#ffe4e6}
+.plattag.tencent{background:#eff6ff;color:#2563eb;border-color:#dbeafe}
+.plattag.youku{background:#f0fdfa;color:#0d9488;border-color:#ccfbf1}
+.plattag.mgtv{background:#fff7ed;color:#ea580c;border-color:#ffedd5}
+.plattag.iqiyi{background:#f0fdf4;color:#16a34a;border-color:#dcfce7}
+.plattag.dandanplay{background:#f5f3ff;color:#7c3aed;border-color:#ede9fe}
 /* ---------- UI v2 ---------- */
 body{max-width:1280px;margin:0 auto;padding:28px 24px 48px;font-size:13.5px;line-height:1.5;color:#1e293b;background:radial-gradient(1100px 460px at 8% -12%,#dbeafe 0,transparent 60%),radial-gradient(900px 420px at 100% -4%,#e6e2ff 0,transparent 55%),#f3f6fb}
 .hero{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:0 0 16px}
@@ -3430,11 +3437,13 @@ function renderTasks(d){
   let q=d.queue||[];
   queueList.innerHTML=q.length?q.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+(t.status==='running'?'run':'wait')+'">'+(t.status==='running'?'运行中':'排队中')+'</span>'+viaTag(t.via)+esc((t.lib?t.lib+' / ':'')+t.name)+'</div>').join(''):'<div class="empty">暂无待处理任务</div>';
   const rec=d.recent_ok||[];
-  recentList.innerHTML=rec.length?rec.map(t=>'<div class="taskrow recentrow" title="'+esc(t.name)+'">'+stTag(t.status)+viaTag(t.via)+'<span class="dname">'+esc((t.lib?t.lib+' / ':'')+t.name)+'</span>'+(t.count?'<span class="dcount">'+t.count+'条</span>':'')+'<span class="rowtime">'+esc(t.ts||'')+'</span></div>').join(''):'<div class="empty">暂无最近下载成功记录</div>';
+  recentList.innerHTML=rec.length?rec.map(t=>'<div class="taskrow recentrow" title="'+esc(t.name)+'">'+stTag(t.status)+platTag(t.source)+viaTag(t.via)+'<span class="dname">'+esc((t.lib?t.lib+' / ':'')+t.name)+'</span>'+(t.count?'<span class="dcount">'+t.count+'条</span>':'')+'<span class="rowtime">'+esc(t.ts||'')+'</span></div>').join(''):'<div class="empty">暂无最近下载成功记录</div>';
   renderDone(d);
 }
 function stTag(s){return '<span class="st '+esc(s)+'">'+esc(ST[s]||s)+'</span>';}
-function viaTag(v){if(!v)return '';const c=v.indexOf('API')>=0?(v.indexOf('+')>=0?'both':'api'):(v.indexOf('实时')>=0?'watch':'');return '<span class="viatag '+c+'" title="发现渠道：'+esc(v)+'">'+esc(v)+'</span>';}
+const PLAT={bilibili:'B站',tencent:'腾讯',youku:'优酷',mgtv:'芒果',iqiyi:'爱奇艺',dandanplay:'弹弹play'};
+function platTag(src){if(!src)return '';const k=String(src).split(':')[0];const label=PLAT[k];if(!label)return '';return '<span class="plattag '+esc(k)+'" title="弹幕来源：'+esc(label)+' ('+esc(src)+')">'+esc(label)+'</span>';}
+function viaTag(v){if(!v||v==='API+扫盘'||v==='历史记录')return '';const c=v.indexOf('API')>=0?'api':(v.indexOf('实时')>=0?'watch':'');return '<span class="viatag '+c+'" title="发现渠道：'+esc(v)+'">'+esc(v)+'</span>';}
 function renderDone(d){
   const el=document.getElementById('doneList');
   const st=el.scrollTop;
@@ -3453,12 +3462,12 @@ function renderDone(d){
     list.forEach(g=>{
       if(!g.has_ep){
         const e=(g.episodes||[])[0]||{};
-        inner+='<div class="taskrow doneitem" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+viaTag(e.via)+'<span class="dname">'+esc(e.name||g.series)+'</span>'+(e.count?'<span class="dcount">'+e.count+'条</span>':'')+'<span class="rowtime">'+esc(e.ts||'')+'</span></div>';
+        inner+='<div class="taskrow doneitem" title="'+esc(e.name||g.series)+'">'+stTag(e.status)+platTag(e.source)+viaTag(e.via)+'<span class="dname">'+esc(e.name||g.series)+'</span>'+(e.count?'<span class="dcount">'+e.count+'条</span>':'')+'<span class="rowtime">'+esc(e.ts||'')+'</span></div>';
         return;
       }
       const open=openGroups.has(g.key);
       const badge=g.ok===g.total?'<span class="st ok">已完成</span>':'<span class="st part">'+g.ok+'/'+g.total+' 成功</span>';
-      const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+viaTag(e.via)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
+      const eps=(g.episodes||[]).map(e=>'<div class="eprow" title="'+esc(e.name)+'">'+stTag(e.status)+platTag(e.source)+viaTag(e.via)+'<span class="epname">'+esc(e.ep||e.name)+'</span>'+(e.count?'<span class="epmeta" style="margin-left:auto">'+e.count+' 条</span>':'')+'<span class="epmeta"'+(e.count?'':' style="margin-left:auto"')+'>'+esc(e.ts||'')+'</span></div>').join('');
       inner+='<div class="grp'+(open?' open':'')+'" data-key="'+esc(g.key)+'">'+
         '<div class="grphead" data-key="'+esc(g.key)+'"><span class="caret">▶</span>'+badge+
         '<span class="grpname">'+esc(g.series)+'</span>'+
