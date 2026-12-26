@@ -723,6 +723,94 @@ def fnos_discover(cfg, names, recent_days=None):
     return sorted(found.keys()), ""
 
 
+def _parse_mp_date(val):
+    """解析 MoviePilot 整理历史中的日期字符串为 epoch 秒"""
+    if not val:
+        return 0.0
+    txt = str(val).strip()[:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(txt, fmt))
+        except ValueError:
+            pass
+    return 0.0
+
+
+def moviepilot_call(cfg, path, params=None):
+    """调用 MoviePilot REST API（X-API-KEY 认证），返回 (json, err)"""
+    mp = cfg.get("moviepilot") or {}
+    base = str(mp.get("base") or "").strip().rstrip("/")
+    key = str(mp.get("api_key") or "").strip()
+    if not (base and key):
+        return None, "未配置 MoviePilot 地址或 API Key"
+    if not base.startswith(("http://", "https://")):
+        base = "http://" + base
+    url = base + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    cmd = ["curl", "-s", "-m", "15", "-H", "X-API-KEY: " + key,
+           "-H", "Accept: application/json", url]
+    txt = ""
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=20)
+        txt = p.stdout.decode("utf-8", "replace").strip()
+        j = json.loads(txt)
+    except Exception as e:
+        return None, "MoviePilot 请求失败：%s" % e
+    if not isinstance(j, dict) or not j.get("success"):
+        msg = (j.get("message") or txt[:120]) if isinstance(j, dict) else txt[:120]
+        return None, "MoviePilot 返回错误：%s" % (msg or "请检查地址和 API Key")
+    return j, ""
+
+
+def moviepilot_discover(cfg, names, recent_days=None):
+    """从 MoviePilot 整理历史发现经它入库的视频文件。
+    返回 (paths, err)：paths 为 None 表示未配置或不可用（不影响飞牛 API 与本地扫盘）。
+    """
+    mp = cfg.get("moviepilot") or {}
+    if not (str(mp.get("base") or "").strip() and str(mp.get("api_key") or "").strip()):
+        return None, "未配置 MoviePilot"
+    cut = (time.time() - recent_days * 86400) if recent_days else 0.0
+    _, dirs = resolve_libs(cfg, None)
+    prefixes = tuple(os.path.abspath(d).rstrip("/") + "/" for d in dirs if d)
+    found = {}
+    for page in range(1, 21):
+        j, err = moviepilot_call(cfg, "/api/v1/history/transfer",
+                                 {"page": page, "count": 100, "status": "true"})
+        if not j:
+            return None, err
+        data = j.get("data") or {}
+        rows = data.get("list") or []
+        if not rows:
+            break
+        stop = False
+        for it in rows:
+            if it.get("status") is False:
+                continue
+            dt = _parse_mp_date(it.get("date"))
+            if cut and dt and dt < cut:
+                stop = True
+                continue
+            p = fnos_path_to_local(cfg, str(it.get("dest") or "").strip())
+            if not p or os.path.splitext(p)[1].lower() not in VIDEO_EXT:
+                continue
+            if not os.path.isfile(p):
+                continue
+            ap = os.path.abspath(p)
+            if prefixes and not any(ap.startswith(d) for d in prefixes):
+                continue
+            if cut and not dt:
+                try:
+                    if os.path.getmtime(p) < cut:
+                        continue
+                except OSError:
+                    continue
+            found[ap] = dt
+        if stop or len(rows) < 100 or page * 100 >= int(data.get("total") or 0):
+            break
+    return sorted(found.keys()), ""
+
+
 def dandan_verify(dcfg):
     """实际调用弹弹play 接口校验 AppId / AppSecret 签名"""
     app_id, app_secret = dcfg.get("app_id", "").strip(), dcfg.get("app_secret", "").strip()
@@ -2676,18 +2764,23 @@ def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs
             local_recent = local_videos
         api_paths, api_err = fnos_discover(cfg, names, recent_days)
         api_ok = api_paths is not None
-        if api_ok:
-            videos = sorted(set(local_recent) | set(api_paths))
-            log("检测新增：飞牛 API 入库记录 %d 个 + 本地目录（%s）%d 个，合并去重 %d 个视频" % (
-                len(api_paths), ("最近 %d 天" % recent_days) if recent_days else "全量",
+        mp_paths, mp_err = moviepilot_discover(cfg, names, recent_days)
+        mp_ok = mp_paths is not None
+        mp_set = set(mp_paths or [])
+        if api_ok or mp_ok:
+            videos = sorted(set(local_recent) | set(api_paths or []) | mp_set)
+            log("检测新增：飞牛 API 入库记录 %d 个 + MoviePilot 整理记录 %s + 本地目录（%s）%d 个，合并去重 %d 个视频" % (
+                len(api_paths or []), str(len(mp_paths)) if mp_ok else "未启用",
+                ("最近 %d 天" % recent_days) if recent_days else "全量",
                 len(local_recent), len(videos)))
         else:
             videos = local_recent
             log("检测新增：飞牛 API 不可用（%s），回退本地目录扫描 %d 个视频%s" % (
                 api_err, len(videos), ("（最近 %d 天）" % recent_days) if recent_days else ""))
-        LAST_DISCOVER.update({"ts": time.time(), "mode": "fnos_api+local" if api_ok else "local",
-                              "api": api_ok, "api_files": len(api_paths or []), "queued": len(videos),
-                              "up_to_date": 0, "recent_days": recent_days})
+        LAST_DISCOVER.update({"ts": time.time(), "mode": "fnos_api+moviepilot+local" if (api_ok and mp_ok) else ("fnos_api+local" if api_ok else "local"),
+                              "api": api_ok, "api_files": len(api_paths or []),
+                              "moviepilot": mp_ok, "moviepilot_files": len(mp_paths or []),
+                              "queued": len(videos), "up_to_date": 0, "recent_days": recent_days})
         if not force:
             # 已处理过且文件未变化（缓存完成 + 弹幕文件仍在）的视频不再入队，避免定时扫描时队列刷出一大堆任务
             with CACHE_LOCK:
@@ -2711,7 +2804,8 @@ def _run_scan_locked(cfg, cache, limit=None, force=False, recent_days=None, libs
         for p in videos:
             ap = os.path.abspath(p)
             in_local, in_api = ap in local_set, ap in api_set
-            via_map[ap] = ("API+扫盘" if (in_local and in_api) else
+            via_map[ap] = ("MoviePilot" if ap in mp_set else
+                           "API+扫盘" if (in_local and in_api) else
                            "飞牛API" if in_api else
                            "本地扫盘" if in_local else "飞牛API")
     set_discover_via(via_map)
@@ -2962,6 +3056,10 @@ def make_handler(cfg, cache, state):
                              "username": (cfg.get("fnos") or {}).get("username", ""),
                              "has_password": bool((cfg.get("fnos") or {}).get("password")),
                              "connected": bool((cfg.get("fnos") or {}).get("connected"))},
+                    "moviepilot": {"base": (cfg.get("moviepilot") or {}).get("base", ""),
+                                   "has_key": bool((cfg.get("moviepilot") or {}).get("api_key")),
+                                   "connected": bool((cfg.get("moviepilot") or {}).get("connected")),
+                                   "last_msg": (cfg.get("moviepilot") or {}).get("last_msg", "")},
                 }, ensure_ascii=False), "application/json; charset=utf-8")
                 return
             html_page = r"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -3034,6 +3132,7 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .viatag.api{background:#ecfdf5;color:#047857;border-color:#d1fae5}
 .viatag.both{background:#eff6ff;color:#1d4ed8;border-color:#dbeafe}
 .viatag.watch{background:#fffbeb;color:#b45309;border-color:#fef3c7}
+.viatag.mp{background:#fdf2f8;color:#be185d;border-color:#fce7f3}
 .plattag{font-size:10px;line-height:1.4;padding:1px 6px;border-radius:99px;background:#f1f5f9;color:#475569;border:1px solid #e2e8f0;flex-shrink:0;white-space:nowrap;font-weight:600}
 .plattag.bilibili{background:#fff1f2;color:#e11d48;border-color:#ffe4e6}
 .plattag.tencent{background:#eff6ff;color:#2563eb;border-color:#dbeafe}
@@ -3081,7 +3180,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .lib .meta{color:#64748b;font-size:11px}
 .lib input{margin:0;flex-shrink:0}
 .fields{gap:12px 20px;margin-bottom:12px}
-.fields label{font-size:13px;color:#334155;font-weight:500;gap:8px}
+.fields label{font-size:13px;color:#334155;font-weight:500;gap:8px;white-space:nowrap}
 .onerow{gap:8px 10px;flex-wrap:wrap}
 .onerow .feedback{flex:1 1 180px}
 .feedback{font-size:12.5px;margin-left:6px;font-weight:500}
@@ -3207,6 +3306,17 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <button class="secondary" onclick="saveWorkers()">保存并发数</button><span id="workersMsg" class="feedback"></span>
 <span class="muted" style="margin:0">可选 1-10 或直接输入，保存后对正在进行的下载也立即生效</span>
 </div></div>
+
+<div class="card"><h2>连接 MoviePilot（可选，及时发现 MoviePilot 入库的剧集与影片）</h2>
+<p class="muted">填写 MoviePilot 的 Web 地址与 API Key（设置 → 高级 → API 密钥 / <code>API_TOKEN</code>），扫描时会读取它的「整理成功记录」，比单纯飞牛 API / 本地扫盘更早发现由 MoviePilot 下载整理入库的新集与影片。地址填 Web 端口（如 <code>http://192.168.50.130:3000</code>）即可，程序会自动请求 <code>/api/v1/history/transfer</code>；留空则不启用。</p>
+<div class="fields">
+<label>MoviePilot 地址 <input type="text" id="mpBase" placeholder="http://192.168.50.130:3000" style="flex:1 1 220px;min-width:160px"></label>
+<label>API Key <input type="password" id="mpKey" placeholder="API_TOKEN" style="flex:1 1 180px;min-width:140px"></label>
+<button onclick="saveMoviePilot(true)">测试连接并检测</button>
+<button class="secondary" onclick="saveMoviePilot(false)">保存设置</button>
+<span id="mpMsg" class="feedback"></span>
+</div>
+</div>
 
 <div class="card"><h2>本地扫盘设置（定时扫描 / 实时监控）</h2>
 <p class="muted">作用于「服务开启」状态：<b>定时扫描</b>按设定间隔自动扫描所选影视库的新视频（增量近 7 天）；<b>实时监控</b>会持续检查所选影视库目录，新文件写入完成后约 4 秒自动开始下载弹幕，适合追更。服务暂停时两者都不运行；切换实时监控时会先补扫一轮增量。</p>
@@ -3402,7 +3512,7 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
     '<div class="stat-item"><span>弹幕总数</span><b>'+d.comments+'</b></div>'+
     '<div class="stat-item"><span>下载状态</span><b>'+(d.running?'运行中':'空闲')+'</b></div>'+
     '<div class="stat-item"><span>重排状态</span><b>'+(d.restyle_running?'进行中':'空闲')+'</b></div>'+
-    '<div class="stat-item"><span>新增检测</span><b>'+((d.discover&&d.discover.api)?('飞牛API + 本地'):'本地目录')+'</b></div>'+
+    '<div class="stat-item"><span>新增检测</span><b>'+((d.discover&&d.discover.moviepilot)?('MoviePilot + 飞牛API + 本地'):((d.discover&&d.discover.api)?('飞牛API + 本地'):'本地目录'))+'</b></div>'+
     '<div class="stat-item"><span>扫盘方式</span><b>'+(d.scan_mode==='realtime'?('实时监控'+(d.watch&&d.watch.active?'（监听'+d.watch.files+'个文件）':'')):('定时 · '+fmtInterval(d.scan_interval_min)))+'</b></div>'+
     '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
@@ -3412,6 +3522,8 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(d=>{
     appid.value=d.dandanplay.app_id||'';
     if(d.fnos){fnosBase.value=d.fnos.base||'';fnosUser.value=d.fnos.username||'';
       fnosPass.placeholder=d.fnos.has_password?'已保存，留空沿用':'飞牛密码';}
+    if(d.moviepilot){mpBase.value=d.moviepilot.base||'';
+      mpKey.placeholder=d.moviepilot.has_key?'已保存，留空则沿用':'API_TOKEN';}
     workers.value=d.workers||3;
     document.getElementById('scan_mode').value=d.scan_mode||'interval';
     document.getElementById('scan_interval_min').value=d.scan_interval_min||360;
@@ -3443,7 +3555,7 @@ function renderTasks(d){
 function stTag(s){return '<span class="st '+esc(s)+'">'+esc(ST[s]||s)+'</span>';}
 const PLAT={bilibili:'B站',tencent:'腾讯',youku:'优酷',mgtv:'芒果',iqiyi:'爱奇艺',dandanplay:'弹弹play'};
 function platTag(src){if(!src)return '';const k=String(src).split(':')[0];const label=PLAT[k];if(!label)return '';return '<span class="plattag '+esc(k)+'" title="弹幕来源：'+esc(label)+' ('+esc(src)+')">'+esc(label)+'</span>';}
-function viaTag(v){if(!v||v==='API+扫盘'||v==='历史记录')return '';const c=v.indexOf('API')>=0?'api':(v.indexOf('实时')>=0?'watch':'');return '<span class="viatag '+c+'" title="发现渠道：'+esc(v)+'">'+esc(v)+'</span>';}
+function viaTag(v){if(!v||v==='API+扫盘'||v==='历史记录')return '';const c=v==='MoviePilot'?'mp':(v.indexOf('API')>=0?'api':(v.indexOf('实时')>=0?'watch':''));return '<span class="viatag '+c+'" title="发现渠道：'+esc(v)+'">'+esc(v)+'</span>';}
 function renderDone(d){
   const el=document.getElementById('doneList');
   const st=el.scrollTop;
@@ -3516,6 +3628,16 @@ function saveStyle(restyle){let libs=chosen();
 function saveCfg(){fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({app_id:appid.value.trim(),app_secret:appsecret.value.trim()})})
   .then(r=>r.json()).then(d=>{feedback(cfgMsg,d.msg,d.ok);appid.value=appid.value.trim();refresh();});}
+function saveMoviePilot(testOnly){
+  feedback(mpMsg,testOnly?'正在连接 MoviePilot 并检测整理记录…':'正在保存并检测 MoviePilot…',true);
+  fetch('/api/moviepilot',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({base:mpBase.value.trim(),api_key:mpKey.value.trim(),test_only:!!testOnly})})
+  .then(r=>r.json()).then(d=>{
+    feedback(mpMsg,d.msg,d.ok);
+    if(d.ok&&!testOnly){mpKey.value='';mpKey.placeholder='已保存，留空则沿用';}
+    refresh();
+  }).catch(e=>feedback(mpMsg,'请求失败：'+e,false));
+}
 function testFnosApi(){
   feedback(apiMsg,'正在登录并获取飞牛 API…',true);
   fetch('/api/fnos_api',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -3635,6 +3757,54 @@ refresh();setInterval(refresh,4000);
                 log("检测飞牛 API：" + msg)
                 self._send(json.dumps({"ok": True, "msg": msg, "items": total, "files": len(all_files),
                                        "recent": len(recent_files or [])},
+                                      ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            if self.path == "/api/moviepilot":
+                try:
+                    d = json.loads(body)
+                except Exception:
+                    d = {}
+                mp = cfg.setdefault("moviepilot", {})
+                base = str(d.get("base") if d.get("base") is not None else mp.get("base") or "").strip()
+                key = str(d.get("api_key") if d.get("api_key") is not None else mp.get("api_key") or "").strip()
+                if base and not base.startswith(("http://", "https://")):
+                    base = "http://" + base
+                test_only = bool(d.get("test_only"))
+                if not test_only:
+                    mp.update({"base": base, "api_key": key})
+                    save_config(CONFIG_PATH, cfg)
+                if not base or not key:
+                    if not test_only:
+                        mp["connected"] = False
+                        mp["last_msg"] = ""
+                        save_config(CONFIG_PATH, cfg)
+                    self._send(json.dumps({"ok": False, "msg": "请填写 MoviePilot 地址和 API Key"},
+                                          ensure_ascii=False), "application/json; charset=utf-8")
+                    return
+                j, err = moviepilot_call(cfg, "/api/v1/history/transfer", {"page": 1, "count": 1, "status": "true"})
+                if not j:
+                    msg = "连接失败：" + err
+                    if not test_only:
+                        mp["connected"] = False
+                        mp["last_msg"] = msg
+                        save_config(CONFIG_PATH, cfg)
+                    self._send(json.dumps({"ok": False, "msg": msg}, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                    return
+                total = int((j.get("data") or {}).get("total") or 0)
+                days = int(cfg.get("recent_days", 7) or 7)
+                names, _ = resolve_libs(cfg, None)
+                paths, _e = moviepilot_discover(cfg, names, days)
+                all_paths, _e2 = moviepilot_discover(cfg, names, None)
+                msg = ("MoviePilot 连接成功：整理成功记录 %d 条，媒体库中可读取 %d 个视频，最近 %d 天 %d 个" % (
+                    total, len(all_paths or []), days, len(paths or [])))
+                mp["connected"] = True
+                mp["last_msg"] = msg
+                mp["last_test"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                save_config(CONFIG_PATH, cfg)
+                log("检测 MoviePilot：" + msg)
+                self._send(json.dumps({"ok": True, "msg": msg, "total": total,
+                                       "files": len(all_paths or []), "recent": len(paths or [])},
                                       ensure_ascii=False), "application/json; charset=utf-8")
                 return
             if self.path == "/api/sync_libs":
@@ -3867,6 +4037,7 @@ def main():
         cfg = load_config(CONFIG_PATH)
     ass_d = cfg.setdefault("ass", {})
     ass_d["area"] = normalize_area(ass_d.get("area", "full"))
+    cfg.setdefault("moviepilot", {"base": "", "api_key": ""})
     try:
         cfg["workers"] = max(1, min(MAX_WORKERS, int(cfg.get("workers", 3))))
     except (ValueError, TypeError):
