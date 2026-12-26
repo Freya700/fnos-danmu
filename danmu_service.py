@@ -3427,7 +3427,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .modal .primary:hover{filter:brightness(1.05)}
 @media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}.leftstack{height:auto}.leftpart .listbox{height:min(26vh,240px)}.libs{grid-template-columns:1fr}}
 </style></head><body>
-<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><div style="display:flex;align-items:center;gap:10px"><span class="tag">fnOS · Emby · PotPlayer</span><button class="secondary" onclick="logout()" style="margin:0">退出登录</button></div></div>
+<div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><div style="display:flex;align-items:center;gap:10px"><span class="tag">fnOS · Emby · PotPlayer</span><button class="secondary" onclick="openAuthModal()" style="margin:0">账号设置</button></div></div>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
 <span class="muted">暂停后停止定时与手动弹幕下载，Web 管理页仍可访问</span>
 <button id="svcBtn" class="secondary" onclick="toggleService()">暂停服务</button></div>
@@ -3509,16 +3509,6 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 <div><div class="listcol-title"><span class="dot green"></span>已完成（按影视库分组 · 点剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
 </div></div>
 
-<div class="card"><h2>⑥ 登录账号与密码</h2>
-<p class="muted">管理界面默认账号与密码均为 <b>666</b>，建议首次登录后修改。修改需验证当前密码，保存后立即生效，当前登录状态保持有效。</p>
-<div class="fields">
-<label>当前密码 <input type="password" id="authOld" placeholder="验证身份" autocomplete="current-password" style="width:130px"></label>
-<label>新账号 <input type="text" id="authUser" placeholder="留空沿用当前账号" autocomplete="username" style="width:150px"></label>
-<label>新密码 <input type="password" id="authNew" placeholder="至少 3 位" autocomplete="new-password" style="width:130px"></label>
-<label>确认新密码 <input type="password" id="authNew2" placeholder="再次输入" autocomplete="new-password" style="width:130px"></label>
-<button onclick="saveAuth()">保存并生效</button><span id="authMsg" class="feedback"></span>
-</div></div>
-
 <div id="dirModal" class="modal-mask">
   <div class="modal">
     <div class="modal-head"><b>选择本地文件夹</b><span id="dirModalLib" class="tag"></span><button type="button" class="modal-x" onclick="closeDirPicker()">关闭</button></div>
@@ -3530,8 +3520,26 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
   </div>
 </div>
 
+<div id="authModal" class="modal-mask">
+  <div class="modal" style="width:min(480px,100%)">
+    <div class="modal-head"><b>账号设置</b><button type="button" class="modal-x" onclick="closeAuthModal()">关闭</button></div>
+    <div class="muted" style="margin:0">默认账号与密码均为 <b>666</b>，建议首次登录后修改。修改需验证当前密码，保存后立即生效且当前登录保持有效。</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin:4px 0 0">
+      <label style="font-size:12.5px;color:#334155;font-weight:600;display:flex;flex-direction:column;gap:5px">当前密码
+        <input type="password" id="authOld" placeholder="验证身份" autocomplete="current-password" style="width:100%;margin:0"></label>
+      <label style="font-size:12.5px;color:#334155;font-weight:600;display:flex;flex-direction:column;gap:5px">新账号
+        <input type="text" id="authUser" placeholder="留空沿用当前账号" autocomplete="username" style="width:100%;margin:0"></label>
+      <label style="font-size:12.5px;color:#334155;font-weight:600;display:flex;flex-direction:column;gap:5px">新密码
+        <input type="password" id="authNew" placeholder="至少 3 位" autocomplete="new-password" style="width:100%;margin:0"></label>
+      <label style="font-size:12.5px;color:#334155;font-weight:600;display:flex;flex-direction:column;gap:5px">确认新密码
+        <input type="password" id="authNew2" placeholder="再次输入" autocomplete="new-password" style="width:100%;margin:0"></label>
+    </div>
+    <div class="modalfoot" style="margin-top:6px"><span id="authMsg" class="feedback" style="margin:0"></span><button type="button" class="modal-x" onclick="logout()">退出登录</button><button type="button" class="primary" onclick="saveAuth()">保存并生效</button></div>
+  </div>
+</div>
+
 <script>
-let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set(), closedCats=new Set();
+let firstLoad=true, libData=[], serviceEnabled=true, lastSel='', lastStatus=null, openGroups=new Set(), openCats=new Set();
 function fmtInterval(m){m=+m||360;if(m>=1440&&m%1440===0)return (m/1440)+' 天';if(m%60===0)return (m/60)+' 小时';return m+' 分钟';}
 function scanModeUI(){
   const m=document.getElementById('scan_mode').value;
@@ -3679,7 +3687,6 @@ function refresh(){fetch('/api/status').then(r=>{if(r.status===401){location.rel
     '<div class="stat-item"><span>扫盘方式</span><b>'+(d.scan_mode==='realtime'?('实时监控'+(d.watch&&d.watch.active?'（监听'+d.watch.files+'个文件）':'')):('定时 · '+fmtInterval(d.scan_interval_min)))+'</b></div>'+
     '<div class="stat-item wide"><span>弹幕源</span><b>'+esc((d.sources||[]).join(' / '))+'</b></div>';
   renderTasks(d);
-  document.getElementById('authUser').placeholder='当前：'+(d.auth_username||'666')+'（留空不修改）';
   if(firstLoad){renderLibs(d.libraries||[],d.selected_libs||[]);
     if(d.ass)area.value=d.ass.area||'full';
     ['speed','font_size','opacity','duration'].forEach(k=>{if(d.ass&&d.ass[k]!==undefined)document.getElementById(k).value=d.ass[k];});
@@ -3705,6 +3712,13 @@ function start(full){if(!serviceEnabled){msg.textContent='服务已暂停，请�
     body:JSON.stringify({full:!!full,libs:libs,force:document.getElementById('force').checked})})
   .then(r=>r.text()).then(x=>{msg.textContent=x;refresh();});}
 function feedback(el,text,ok){el.textContent=text;el.title=text;el.className='feedback '+(ok?'ok':'err');}
+function openAuthModal(){
+  document.getElementById('authModal').classList.add('show');
+  document.getElementById('authMsg').textContent='';
+  document.getElementById('authOld').focus();
+}
+function closeAuthModal(){document.getElementById('authModal').classList.remove('show');}
+document.getElementById('authModal').addEventListener('click',e=>{if(e.target.id==='authModal')closeAuthModal();});
 function logout(){fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'}).then(()=>location.reload());}
 function saveAuth(){
   const oldp=document.getElementById('authOld').value;
@@ -3720,6 +3734,7 @@ function saveAuth(){
       document.getElementById('authOld').value='';
       document.getElementById('authNew').value='';
       document.getElementById('authNew2').value='';
+      closeAuthModal();
       refresh();
     }
   }).catch(()=>feedback(authMsg,'请求失败，请稍后重试',false));
@@ -3770,7 +3785,7 @@ function renderDone(d){
         '<div class="eps">'+eps+'</div></div>';
     });
     const epsTotal=list.reduce((a,g)=>a+g.total,0), cmt=list.reduce((a,g)=>a+g.comments,0);
-    const collapsed=closedCats.has(lib);
+    const collapsed=!openCats.has(lib);
     html+='<div class="cat'+(collapsed?' collapsed':'')+'" data-cat="'+esc(lib)+'">'+
       '<div class="cathead" data-cat="'+esc(lib)+'"><span class="caret">▶</span><span class="catname">'+esc(lib)+'</span>'+
       '<span class="catcount">'+list.length+' 部</span><span class="catmeta">'+epsTotal+' 集 · '+cmt+' 条</span></div>'+
@@ -3780,7 +3795,7 @@ function renderDone(d){
 }
 document.getElementById('doneList').addEventListener('click',e=>{
   const ch=e.target.closest('.cathead');
-  if(ch){const c=ch.dataset.cat;if(closedCats.has(c))closedCats.delete(c);else closedCats.add(c);if(lastStatus)renderDone(lastStatus);return;}
+  if(ch){const c=ch.dataset.cat;if(openCats.has(c))openCats.delete(c);else openCats.add(c);if(lastStatus)renderDone(lastStatus);return;}
   const h=e.target.closest('.grphead');if(!h)return;
   const k=h.dataset.key;
   if(openGroups.has(k))openGroups.delete(k);else openGroups.add(k);
