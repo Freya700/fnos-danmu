@@ -71,8 +71,8 @@ def fmt_done_time(ts):
         return ""
     lt = time.localtime(ts)
     if lt.tm_year == time.localtime().tm_year:
-        return time.strftime("%m-%d %H:%M", lt)
-    return time.strftime("%Y-%m-%d %H:%M", lt)
+        return time.strftime("%m-%d %H:%M:%S", lt)
+    return time.strftime("%Y-%m-%d %H:%M:%S", lt)
 
 
 def record_done(key, rec, keep_ok=False):
@@ -2900,10 +2900,14 @@ def make_handler(cfg, cache, state):
                 done_snap = done_all[-60:][::-1]
                 done_total = len(done_all)
                 done_groups = group_done(done_all)
+                recent_ok = [dict(t) for t in done_all
+                             if t.get("status") in ("ok", "exists") and (t.get("at") or 0) > 0]
+                recent_ok.sort(key=lambda t: -(t.get("at") or 0))
+                recent_ok = recent_ok[:10]
                 self._send(json.dumps({
                     "queue": queue_snap, "queue_total": queue_total,
                     "completed": done_snap, "completed_total": done_total,
-                    "done_groups": done_groups,
+                    "done_groups": done_groups, "recent_ok": recent_ok,
                     "workers": worker_limit(cfg),
                     "scan_mode": normalize_scan_mode(cfg.get("scan_mode")),
                     "scan_interval_min": scan_interval_min(cfg),
@@ -2986,7 +2990,8 @@ pre{background:#111827;color:#d1d5db;padding:12px;border-radius:8px;overflow:aut
 .eprow .st{flex-shrink:0;margin-right:0}
 .epname{font-weight:600;color:#374151;white-space:nowrap}
 .epmeta{color:#6b7280;font-size:11px;flex-shrink:0}
-.doneitem{display:flex;align-items:center;gap:6px}
+.doneitem,.recentrow{display:flex;align-items:center;gap:6px}
+.recentrow .st{min-width:48px;text-align:center}
 .dname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dcount{color:#6b7280;font-size:11px;flex-shrink:0}
 .rowtime{margin-left:auto;color:#94a3b8;font-size:11px;flex-shrink:0;white-space:nowrap}
@@ -3037,12 +3042,18 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 #msg{font-size:12.5px;color:#059669}
 .tag{font-size:11px;font-weight:700;background:#e0ecff;color:#1d4ed8;padding:2px 8px;border-radius:99px;margin-left:4px}
 .tasks-card{padding-bottom:20px}
-.lists{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:18px}
+.lists{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:18px;--listh:clamp(440px,58vh,720px)}
+.leftstack{display:flex;flex-direction:column;gap:14px;height:var(--listh)}
+.leftpart{display:flex;flex-direction:column;min-height:0}
+.leftpart.qpart{flex:0 0 38%}
+.leftpart.rpart{flex:1 1 auto}
+.leftpart .listcol-title{margin-bottom:8px}
+.leftpart .listbox{height:auto;flex:1 1 auto;min-height:0}
 .listcol-title{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#0f172a;margin:0 0 9px;padding-left:2px}
 .dot{width:8px;height:8px;border-radius:50%;display:inline-block;flex-shrink:0}
 .dot.blue{background:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.18)}
 .dot.green{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.18)}
-.listbox{height:clamp(440px,58vh,720px);overflow:auto;border:1px solid #e3eaf2;border-radius:12px;padding:10px;background:#f7f9fc;font-size:12.5px;scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
+.listbox{height:var(--listh);overflow:auto;border:1px solid #e3eaf2;border-radius:12px;padding:10px;background:#f7f9fc;font-size:12.5px;scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
 .listbox::-webkit-scrollbar{width:8px;height:8px}
 .listbox::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:99px;border:2px solid #f7f9fc}
 .listbox::-webkit-scrollbar-thumb:hover{background:#94a3b8}
@@ -3116,7 +3127,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 .dircur{flex:1;min-width:0;font-size:12px;color:#475569;font-family:Consolas,"Courier New",monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .modal .primary{padding:7px 14px;border-radius:9px;border:0;background:linear-gradient(135deg,#2563eb,#3b82f6);color:#fff;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit}
 .modal .primary:hover{filter:brightness(1.05)}
-@media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}.libs{grid-template-columns:1fr}}
+@media (max-width:860px){body{padding:18px 14px 36px}h1{font-size:20px}.lists{grid-template-columns:1fr}.listbox{height:min(54vh,500px)}.leftstack{height:auto}.leftpart .listbox{height:min(26vh,240px)}.libs{grid-template-columns:1fr}}
 </style></head><body>
 <div class="hero"><div><h1>飞牛影视弹幕下载器</h1><p class="sub">按影视库下载 · 自定义显示区域与速度 · 自动生成 ASS 外挂弹幕字幕</p></div><span class="tag">fnOS · Emby · PotPlayer</span></div>
 <div class="card servicebar"><b>服务开关</b><span id="svcBadge" class="badge on">运行中</span>
@@ -3182,7 +3193,10 @@ input[type=checkbox]{width:15px;height:15px;accent-color:#2563eb;margin:0;vertic
 
 <div class="card tasks-card"><h2>任务队列与已完成</h2>
 <div class="lists">
-<div><div class="listcol-title"><span class="dot blue"></span>待处理队列 <span id="qCount" class="tag">0</span></div><div id="queueList" class="listbox"></div></div>
+<div class="leftstack">
+<div class="leftpart qpart"><div class="listcol-title"><span class="dot blue"></span>待处理队列 <span id="qCount" class="tag">0</span></div><div id="queueList" class="listbox"></div></div>
+<div class="leftpart rpart"><div class="listcol-title"><span class="dot green"></span>最近下载成功（10 条）</div><div id="recentList" class="listbox"></div></div>
+</div>
 <div><div class="listcol-title"><span class="dot green"></span>已完成（按影视库分组 · 点剧集展开集数） <span id="dCount" class="tag">0</span></div><div id="doneList" class="listbox"></div></div>
 </div></div>
 
@@ -3376,6 +3390,8 @@ function renderTasks(d){
   qCount.textContent=d.queue_total||0;dCount.textContent=d.completed_total||0;
   let q=d.queue||[];
   queueList.innerHTML=q.length?q.map(t=>'<div class="taskrow" title="'+esc(t.name)+'"><span class="st '+(t.status==='running'?'run':'wait')+'">'+(t.status==='running'?'运行中':'排队中')+'</span>'+esc((t.lib?t.lib+' / ':'')+t.name)+'</div>').join(''):'<div class="empty">暂无待处理任务</div>';
+  const rec=d.recent_ok||[];
+  recentList.innerHTML=rec.length?rec.map(t=>'<div class="taskrow recentrow" title="'+esc(t.name)+'">'+stTag(t.status)+'<span class="dname">'+esc((t.lib?t.lib+' / ':'')+t.name)+'</span>'+(t.count?'<span class="dcount">'+t.count+'条</span>':'')+'<span class="rowtime">'+esc(t.ts||'')+'</span></div>').join(''):'<div class="empty">暂无最近下载成功记录</div>';
   renderDone(d);
 }
 function stTag(s){return '<span class="st '+esc(s)+'">'+esc(ST[s]||s)+'</span>';}
